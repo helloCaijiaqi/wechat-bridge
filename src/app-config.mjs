@@ -69,6 +69,13 @@ function normalize(raw) {
   return cfg;
 }
 
+let watcher = null;
+let reloadTimer = null;
+
+/** 外部文件变更热加载（2026-11-28）：watch config.json 所在目录并过滤文件名——
+ *  文件不存在时 fs.watch(文件) 会 ENOENT。防抖 300ms（编辑器/原子写会连发多次
+ *  change）；重读后与内存一致则跳过通知（面板保存路径 saveAppConfig 已同步内存
+ *  并通知过，避免双通知）。watch 失败不致命：退化为「改文件需重启」。 */
 export function loadAppConfig({ logger = () => {} } = {}) {
   try {
     current = normalize(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')));
@@ -76,6 +83,35 @@ export function loadAppConfig({ logger = () => {} } = {}) {
   } catch {
     current = { ...APP_CONFIG_DEFAULTS };
     logger(`app config 缺省（无 ${CONFIG_PATH} 或解析失败），使用默认值`);
+  }
+  if (!watcher) {
+    try {
+      const dir = path.dirname(CONFIG_PATH);
+      const base = path.basename(CONFIG_PATH);
+      watcher = fs.watch(dir, { persistent: false }, (_event, filename) => {
+        if (filename && filename !== base) return;
+        if (reloadTimer) clearTimeout(reloadTimer);
+        reloadTimer = setTimeout(() => {
+          reloadTimer = null;
+          let next;
+          try {
+            next = normalize(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')));
+          } catch {
+            return; // 文件暂不可读（半写状态/被删）——等下一次 change 或面板保存
+          }
+          if (JSON.stringify(next) === JSON.stringify(getAppConfig())) return;
+          const prevAllowed = current;
+          current = next;
+          logger(`app config 外部变更已热加载: ${CONFIG_PATH}`);
+          for (const fn of listeners) {
+            try { fn(next, prevAllowed); } catch { /* 订阅者异常不阻断 */ }
+          }
+        }, 300);
+      });
+      watcher.on('error', () => { /* 目录 watcher 异常（如目录被删）——静默降级 */ });
+    } catch (e) {
+      logger(`app config watcher 启动失败（外部改文件需重启生效）: ${e?.message ?? e}`);
+    }
   }
   return current;
 }
