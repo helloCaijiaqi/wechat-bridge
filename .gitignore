@@ -1,0 +1,21 @@
+# 运行态与密钥（永不入库）
+state/
+*.secret
+secrets/
+driver/state/
+spike/out/
+spike/*.log
+*.watermark.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Node
+node_modules/
+
+# 系统
+Thumbs.db
+.DS_Store

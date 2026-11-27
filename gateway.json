@@ -1,0 +1,8 @@
+﻿{
+    "id":  "svc-3f8d2c35305d67e4e1f494c2001a6877",
+    "v":  1,
+    "kind":  "service",
+    "secretFile":  "C:\\agent-gateway\\state\\gateway\\secrets\\svc-3f8d2c35305d67e4e1f494c2001a6877.secret",
+    "url":  "http://127.0.0.1:7190",
+    "transport":  "auto"
+}

@@ -1,0 +1,183 @@
+# -*- coding: utf-8 -*-
+"""server.py — wechat-driver 回环 HTTP 服务（P1，计划书 §4.1 三接口）
+
+仅回环监听（127.0.0.1），无鉴权——文档记录该决策（计划书 §4.1，
+跨机部署不在本期边界 §7）。仅用标准库 http.server，无第三方 web 框架。
+
+接口：
+    GET  /health                        → {ok, wxLogin, uiaReady, watermark, ...}
+    GET  /messages?since=<token>&limit= → {messages:[...], watermark}
+    POST /send {convId, convKind, text} → {ok, channel, verified, reason?, seconds?}
+                                          队列满 → HTTP 429 {ok:false, reason:'rate_limited'}
+
+发送节流：wxsend.SendThrottler 内置 >=10s/条 错峰（计划书 §4.1）。
+群消息回读口径未验（P0 私聊结论），群发送 verify=False。
+
+用法：
+    python server.py [--port 8377] [--state-dir ../state]
+环境变量（均可被 CLI 覆盖）：
+    WXDRIVER_PORT / WXDRIVER_STATE_DIR / WX_BOT_NICKNAME / WX_GROUP_WHITELIST / WX_REQUIRE_AT
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+try:
+    os.system("chcp 65001 >nul 2>&1")
+except Exception:
+    pass
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except AttributeError:
+    pass
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from wxread import WxReader          # noqa: E402
+from wxsend import SendThrottler     # noqa: E402
+
+
+def _enum_wechat_windows() -> int:
+    """枚举标题含「微信」的可见顶层窗口数（UIA 就绪的朴素口径：
+    窗口存在即视为可响应；最小化到不响应的细分状态由库原因码自愈）。"""
+    try:
+        import win32gui
+        count = 0
+
+        def _cb(hwnd, _):
+            if win32gui.IsWindowVisible(hwnd):
+                title = win32gui.GetWindowText(hwnd) or ""
+                if "微信" in title:
+                    count += 1
+
+        win32gui.EnumWindows(_cb, None)
+        return count
+    except Exception:
+        return 0
+
+
+class Driver:
+    def __init__(self, state_dir: str, bot_nickname: str = "",
+                 group_whitelist=None, require_at: bool = True):
+        os.makedirs(state_dir, exist_ok=True)
+        self.reader = WxReader(state_dir, bot_nickname=bot_nickname,
+                               group_whitelist=group_whitelist,
+                               require_at=require_at)
+        self.throttler = SendThrottler()
+        self.started_at = int(time.time())
+
+    def health(self) -> dict:
+        wx_login = self.reader.login_ok()
+        wins = _enum_wechat_windows()
+        return {
+            "ok": True,
+            "wxLogin": wx_login,
+            "uiaReady": wx_login and wins > 0,
+            "watermark": self.reader.watermark_summary(),
+            "sendPending": self.throttler.pending(),
+            "uptimeS": int(time.time()) - self.started_at,
+        }
+
+    def messages(self, since_param, limit: int) -> dict:
+        since = self.reader.parse_since(since_param)
+        msgs, token = self.reader.poll_new(since=since, limit_per_conv=min(limit, 200))
+        return {"messages": msgs[:limit], "watermark": token}
+
+    def send(self, body: dict) -> tuple:
+        conv_id = str(body.get("convId") or "").strip()
+        conv_kind = str(body.get("convKind") or "").strip()
+        text = str(body.get("text") or "")
+        if not conv_id or not text.strip():
+            return {"ok": False, "reason": "bad_request: convId/text required"}, 400
+        if not self.reader.login_ok():
+            return {"ok": False, "reason": "wx_not_logged_in"}, 503
+        # UIA 搜索通道需要显示名/备注而非 wxid（wxread 已封装 DB 反查）
+        display_name = self.reader.resolve_display_name(conv_id)
+        # 回读校验：私聊口径已验（P0）；群回读未验，不启用
+        verify = conv_kind != "group"
+        result = self.throttler.enqueue({"conv_id": conv_id,
+                                         "display_name": display_name,
+                                         "text": text, "verify": verify})
+        return result, (429 if result.get("reason") == "rate_limited" else 200)
+
+
+class Handler(BaseHTTPRequestHandler):
+    driver: Driver = None  # 由 main 注入
+
+    def log_message(self, fmt, *args):  # 静默默认 stderr 访问日志
+        pass
+
+    def _json(self, code: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path == "/health":
+            self._json(200, self.driver.health())
+            return
+        if u.path == "/messages":
+            q = parse_qs(u.query)
+            limit = min(int((q.get("limit") or ["200"])[0] or 200), 200)
+            self._json(200, self.driver.messages((q.get("since") or [None])[0], limit))
+            return
+        self._json(404, {"ok": False, "reason": "not_found"})
+
+    def do_POST(self):
+        if urlparse(self.path).path != "/send":
+            self._json(404, {"ok": False, "reason": "not_found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        except Exception as e:
+            self._json(400, {"ok": False, "reason": f"bad_json: {type(e).__name__}"})
+            return
+        payload, code = self.driver.send(body)
+        self._json(code, payload)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int,
+                    default=int(os.environ.get("WXDRIVER_PORT") or 8377))
+    ap.add_argument("--state-dir",
+                    default=os.environ.get("WXDRIVER_STATE_DIR")
+                    or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                    "state"))
+    ap.add_argument("--bot-nickname", default=os.environ.get("WX_BOT_NICKNAME") or "")
+    ap.add_argument("--group-whitelist",
+                    default=os.environ.get("WX_GROUP_WHITELIST") or "",
+                    help="逗号分隔群 id 白名单；空=全放行（P1 开发口径）")
+    ap.add_argument("--require-at", action="store_true",
+                    default=(os.environ.get("WX_REQUIRE_AT") or "on").lower() not in ("off", "0", "false"))
+    args = ap.parse_args()
+
+    whitelist = [w.strip() for w in args.group_whitelist.split(",") if w.strip()]
+    driver = Driver(args.state_dir, bot_nickname=args.bot_nickname,
+                    group_whitelist=whitelist, require_at=args.require_at)
+    Handler.driver = driver
+
+    # 仅回环监听（计划书 §4.1 决策）；ThreadingHTTP 支持 /send 长阻塞不拖死 /health
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    print(f"[server] wechat-driver listening on 127.0.0.1:{args.port} "
+          f"(state={args.state_dir}, groups_whitelisted={len(whitelist)}, require_at={args.require_at})")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("[server] shutdown")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+

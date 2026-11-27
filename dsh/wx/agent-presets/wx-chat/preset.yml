@@ -1,0 +1,3 @@
+name: 微信聊天角色
+description: 微信个人号接入（wechat-bridge）：文本不自动转发，发言必须经 chat_wx_* 工具；群聊 @ 唤醒，私聊直答。
+order: 11

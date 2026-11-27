@@ -1,0 +1,54 @@
+{
+  "v": 1,
+  "platform": "wx",
+  "adapter": "wechat-bridge",
+  "notes": [
+    "能力唯一事实源：/v1/actions 通用分发按本清单做 payload 校验与 handler 路由；GET /v1/actions/manifest 暴露本文件（网关按它生成 chat_wx_* 工具目录，P4 孤儿检测 1:1 对照）。",
+    "wired:true 表示适配器内已有 handler。P4 最小集 = send_text / reply / send_message（计划书 §5 P4）；send_media/send_file 留待驱动图片/文件通道验证后按同范式追加。",
+    "动作类型 send_text/reply/send_message 已在网关 ACTIONS 白名单（contracts.mjs），无需网关扩名单。",
+    "发送端节流由驱动层保证（>=10s/条 错峰，wxsend.SendThrottler）；本清单不声明频控字段。",
+    "target/kind 语义：kind=private|group；conversationId=wxid 或 roomid@chatroom；reply 的引用语义由文本组织（微信 UIA 通道不支持真引用），messageId 仅语义标注。"
+  ],
+  "actions": [
+    {
+      "type": "send_text",
+      "summary": "发送纯文本（回合文本自动投递走这里）",
+      "kind": "write",
+      "wired": true,
+      "payloadSchema": {
+        "type": "object",
+        "required": ["text"],
+        "properties": {
+          "text": { "type": "string", "minLength": 1, "maxLength": 4000 }
+        }
+      }
+    },
+    {
+      "type": "reply",
+      "summary": "回复指定消息（引用语义由文本组织；落地为普通文本）",
+      "kind": "write",
+      "wired": true,
+      "payloadSchema": {
+        "type": "object",
+        "required": ["text"],
+        "properties": {
+          "text": { "type": "string", "minLength": 1, "maxLength": 4000 },
+          "messageId": { "type": "string", "description": "被回复消息 id（仅语义标注，不产生真引用）" }
+        }
+      }
+    },
+    {
+      "type": "send_message",
+      "summary": "发送消息主通道（文本；网关 turn 文本缺省路由）",
+      "kind": "write",
+      "wired": true,
+      "payloadSchema": {
+        "type": "object",
+        "required": ["text"],
+        "properties": {
+          "text": { "type": "string", "minLength": 1, "maxLength": 4000 }
+        }
+      }
+    }
+  ]
+}

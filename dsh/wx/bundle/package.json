@@ -1,0 +1,14 @@
+{
+  "name": "wx-agent-presets",
+  "version": "0.1.0",
+  "description": "agent-gateway 受管的微信平台 DSH preset bundle：把 wx-chat 作为 @deepseek-ai/dsh-agent-preset 行插入（DSH 0.1.7+ 的 preset 机制）。wx 平台无 MCP server 挂载（工具面只有经 agent-gateway 的 chat_wx_*），故不携带工具守卫",
+  "type": "module",
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": [
+        "./presets/wx-chat.patch.yml"
+      ]
+    }
+  }
+}

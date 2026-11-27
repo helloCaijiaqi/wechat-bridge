@@ -1,0 +1,5 @@
+# wechat-bridge 驱动层依赖（Python 3.9+，实测 3.14.3）
+# 驱动库：wechatauto-replica（import 名 wechatauto）
+# - 1.3.0.1（2026-11-22）：修复微信 4.2.0.53 图片密钥，真机 4.2.0.53 验证通过
+# - 兼容范围 4.1.12+，已验证 4.2.0.11 / 4.2.0.13 / 4.2.0.53
+wechatauto-replica==1.3.0.1

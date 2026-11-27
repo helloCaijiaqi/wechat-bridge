@@ -1,0 +1,21 @@
+{
+  "name": "wechat-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "微信个人号接入 agent-gateway（P1-P6，计划书 wechat-dsh-bridge-plan.md）",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node src/bridge.js",
+    "start:driver": "python driver/server.py",
+    "install:preset": "node scripts/install-preset.mjs",
+    "test": "node --test test/bridge.test.mjs"
+  },
+  "dependencies": {
+    "axios": "^1.21.1",
+    "js-yaml": "^4.3.2",
+    "ws": "^8.18.0"
+  }
+}
