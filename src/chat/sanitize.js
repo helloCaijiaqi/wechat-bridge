@@ -34,25 +34,47 @@ export function sanitizeText(input, { maxBytes = MAX_TEXT_BYTES } = {}) {
 }
 
 /**
- * 微信消息（driver /messages 条目）→ 网关入站信封（qq-bridge inbound 同形状，
- * platform 概念映射：roomid@chatroom → kind:'group'，wxid → kind:'private'）。
- * 信封形状以网关 contracts.mjs inboundSchema 为准：message.id 全局稳定（幂等键）。
+ * 微信消息（driver /messages 条目）→ 网关入站信封。
+ * 信封形状以网关 contracts.mjs inboundSchema（strictObject）为准：
+ *   { v, platform, adapterId, traceId, receivedAt,
+ *     conversation: { kind, id }, message: { id, sender: { id, name, roles }, text } }
+ * 概念映射：roomid@chatroom → kind:'group'，wxid → kind:'private'。
+ * message.id 全局稳定（网关幂等键）。strictObject 下任何契约外字段都会被拒收
+ * （真实踩过：自创形状 missing v → E_SCHEMA 整条丢弃），所以这里不做透传扩展。
  */
+let inboundTraceSeq = 0;
+
 export function toInboundEnvelope(msg, { adapterId } = {}) {
   const text = sanitizeText(msg?.text);
-  return {
+  const envelope = {
+    v: 1,
     platform: 'wx',
     adapterId,
-    kind: msg?.convKind === 'group' ? 'group' : 'private',
-    conversationId: String(msg?.convId ?? ''),
+    traceId: `in-${Date.now().toString(36)}-${++inboundTraceSeq}`,
+    receivedAt: Date.now(),
+    conversation: {
+      kind: msg?.convKind === 'group' ? 'group' : 'private',
+      id: String(msg?.convId ?? ''),
+    },
     message: {
       id: String(msg?.id ?? ''),
-      ts: Number(msg?.ts ?? 0),
-      senderId: String(msg?.senderId ?? ''),
-      senderName: String(msg?.senderName ?? ''),
+      sender: {
+        id: String(msg?.senderId ?? ''),
+        name: String(msg?.senderName ?? '').slice(0, 64),
+        roles: ['member'],
+      },
       text,
-      atMe: Boolean(msg?.atMe),
     },
-    raw: msg?.raw && typeof msg.raw === 'object' ? msg.raw : undefined,
   };
+  // 会话窗口快照（wx 统一窗口模式）：驱动采集的同会话最近 N 条上下文。
+  // 字段形状与 gateway inboundSchema.window 契约逐字段对齐（strictObject）；
+  // 旧驱动不给 window 时缺省，新旧任意组合不拒收。
+  if (Array.isArray(msg?.window) && msg.window.length > 0) {
+    envelope.window = msg.window.slice(0, 10).map((w) => ({
+      senderName: String(w?.senderName ?? '').slice(0, 64),
+      text: String(w?.text ?? '').slice(0, 200),
+      ts: Number(w?.ts ?? 0) || 0,
+    }));
+  }
+  return envelope;
 }

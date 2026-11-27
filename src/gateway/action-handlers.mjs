@@ -11,6 +11,7 @@
  * 驱动 429（rate_limited）原样翻译成 E_PLATFORM 回执。
  */
 import { createHttpClient } from '../shared/http-client.mjs';
+import { getAppConfig } from '../app-config.mjs';
 
 export function createWxActionHandlers({
   driverUrl = 'http://127.0.0.1:8377',
@@ -22,7 +23,10 @@ export function createWxActionHandlers({
   /** 驱动发送：convId+convKind+text → {ok, messageId?, error?}。 */
   async function driverSend({ conversationId, kind, text }) {
     const convKind = kind === 'group' ? 'group' : 'private';
-    const res = await http.post('/send', { convId: conversationId, convKind, text });
+    // 发送长度限制（面板 maxTextLength，热生效；0 = 不限）
+    const maxLen = getAppConfig().maxTextLength;
+    const outbound = maxLen > 0 ? String(text).slice(0, maxLen) : String(text);
+    const res = await http.post('/send', { convId: conversationId, convKind, text: outbound });
     if (!res.ok) {
       const reason = res.body?.reason || res.error || `HTTP ${res.status}`;
       return { ok: false, error: { code: res.status === 429 ? 'E_RATE_LIMITED' : 'E_PLATFORM', message: String(reason) } };

@@ -5,11 +5,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, createHash } from 'node:crypto';
 
+// 运行态配置路径指向临时文件（app-config 在 import 时固化路径，须先于动态 import 设置）
+process.env.WX_APP_CONFIG_PATH = `${process.env.TEMP ?? '/tmp'}/wxb-test-config-${process.pid}.json`;
+
 const { sanitizeText, toInboundEnvelope } = await import('../src/chat/sanitize.js');
 const { createGatewayActionsHandler } = await import('../src/gateway/gateway-actions.mjs');
 const { loadActionsManifest, validateActionsManifest } = await import('../src/gateway/actions-manifest.mjs');
 const { createWxActionHandlers } = await import('../src/gateway/action-handlers.mjs');
 const { loadGatewayConfig, gatewayConfigPath } = await import('../src/core/gateway-config.mjs');
+const { loadAppConfig, getAppConfig, saveAppConfig, isConversationAllowed } = await import('../src/app-config.mjs');
 
 const SECRET = 'drill-secret-0123456789abcdef';
 
@@ -29,13 +33,72 @@ await test('净化：20000 字节边界截断（码点安全）', () => {
   assert.equal(Buffer.byteLength(sanitizeText('短文本'), 'utf8'), Buffer.byteLength('短文本', 'utf8'), '不超限不截断');
 });
 
-await test('信封映射：group/private + platform=wx + id 透传（幂等键稳定）', () => {
+await test('信封映射：gateway inboundSchema 契约形状（v/traceId/conversation/sender）', () => {
   const g = toInboundEnvelope({ id: '3:9', ts: 5, convKind: 'group', convId: '123@chatroom', senderId: 'w1', senderName: '甲', text: 'hi', atMe: true }, { adapterId: 'wx-main' });
+  assert.equal(g.v, 1);
   assert.equal(g.platform, 'wx');
-  assert.equal(g.kind, 'group');
+  assert.equal(g.adapterId, 'wx-main');
+  assert.ok(g.traceId.startsWith('in-'));
+  assert.equal(typeof g.receivedAt, 'number');
+  assert.deepEqual(g.conversation, { kind: 'group', id: '123@chatroom' });
+  assert.deepEqual(g.message.sender, { id: 'w1', name: '甲', roles: ['member'] });
   assert.equal(g.message.id, '3:9');
   const p = toInboundEnvelope({ id: '1:2', convKind: 'private', convId: 'wxid_x', text: 'yo' }, { adapterId: 'wx-main' });
-  assert.equal(p.kind, 'private');
+  assert.equal(p.conversation.kind, 'private');
+  assert.equal(p.message.text, 'yo');
+});
+
+// ── 统一窗口模式 ─────────────────────────────────────────────────────────────
+
+await test('窗口透传：window 字段映射契约形状（senderName/text/ts）', () => {
+  const g = toInboundEnvelope({
+    id: '3:9', ts: 5, convKind: 'group', convId: '123@chatroom',
+    senderId: 'w1', senderName: '甲', text: 'hi', atMe: true,
+    window: [
+      { senderName: '乙', text: '刚才群里聊到午饭', ts: 1795753000 },
+      { senderName: '丙', text: 'x'.repeat(500), ts: 1795753100 },
+    ],
+  }, { adapterId: 'wx-main' });
+  assert.equal(g.window.length, 2);
+  assert.deepEqual(g.window[0], { senderName: '乙', text: '刚才群里聊到午饭', ts: 1795753000 });
+  assert.ok(g.window[1].text.length <= 200, '单条截断 200 字');
+});
+
+await test('窗口缺省：旧驱动无 window 时信封不带该字段（契约向后兼容）', () => {
+  const p = toInboundEnvelope({ id: '1:2', convKind: 'private', convId: 'wxid_x', text: 'yo' }, { adapterId: 'wx-main' });
+  assert.equal(p.window, undefined);
+});
+
+await test('窗口超限：>10 条截到前 10 条', () => {
+  const many = Array.from({ length: 15 }, (_, i) => ({ senderName: `u${i}`, text: `m${i}`, ts: i }));
+  const g = toInboundEnvelope({ id: '1:1', convKind: 'private', convId: 'w', text: 't', window: many }, { adapterId: 'a' });
+  assert.equal(g.window.length, 10);
+});
+
+// ── 运行态配置（面板热更）────────────────────────────────────────────────────
+
+await test('白名单判定：空名单按 allowAllWhenEmpty，非空名单精确匹配', () => {
+  loadAppConfig({ logger: () => {} }); // 缺省（无 config.json 时用默认值）
+  saveAppConfig({ allowPrivate: [], allowGroup: [], allowAllWhenEmpty: true });
+  assert.equal(isConversationAllowed('private', 'wxid_any'), true, '空名单+放行开关=全放行');
+  saveAppConfig({ allowPrivate: [], allowGroup: [], allowAllWhenEmpty: false });
+  assert.equal(isConversationAllowed('private', 'wxid_any'), false, '空名单+不放行=全拦');
+  assert.equal(isConversationAllowed('group', '123@chatroom'), false);
+  saveAppConfig({ allowPrivate: ['wxid_a'], allowGroup: ['1@chatroom', '2@chatroom'] });
+  assert.equal(isConversationAllowed('private', 'wxid_a'), true);
+  assert.equal(isConversationAllowed('private', 'wxid_b'), false, '非名单私聊拦截');
+  assert.equal(isConversationAllowed('group', '2@chatroom'), true);
+  assert.equal(isConversationAllowed('group', '9@chatroom'), false, '非名单群拦截');
+});
+
+await test('配置归一化：windowSize 封顶 10、非法输入回落默认', () => {
+  const cfg = saveAppConfig({ windowSize: 99, maxTextLength: -5 });
+  assert.equal(cfg.windowSize, 10, 'windowSize 封顶 10');
+  assert.equal(cfg.maxTextLength, 0, '非法数值回落 0（不限）');
+  const bad = saveAppConfig({ windowSize: 'abc' });
+  assert.equal(bad.windowSize, 0, '字符串数字回落 0');
+  // 恢复默认，避免污染后续用例
+  saveAppConfig({ windowSize: 10 });
 });
 
 // ── 清单 ─────────────────────────────────────────────────────────────────────

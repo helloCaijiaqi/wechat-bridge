@@ -83,9 +83,10 @@ class Driver:
             "uptimeS": int(time.time()) - self.started_at,
         }
 
-    def messages(self, since_param, limit: int) -> dict:
+    def messages(self, since_param, limit: int, window_size: int = 0) -> dict:
         since = self.reader.parse_since(since_param)
-        msgs, token = self.reader.poll_new(since=since, limit_per_conv=min(limit, 200))
+        msgs, token = self.reader.poll_new(since=since, limit_per_conv=min(limit, 200),
+                                           window_size=max(0, min(int(window_size), 10)))
         return {"messages": msgs[:limit], "watermark": token}
 
     def send(self, body: dict) -> tuple:
@@ -98,11 +99,14 @@ class Driver:
             return {"ok": False, "reason": "wx_not_logged_in"}, 503
         # UIA 搜索通道需要显示名/备注而非 wxid（wxread 已封装 DB 反查）
         display_name = self.reader.resolve_display_name(conv_id)
-        # 回读校验：私聊口径已验（P0）；群回读未验，不启用
+        # 回读校验：私聊口径已验（P0）；群回读未验，不启用（wechatauto 库内群口径
+        # 待实测）——显式标注 verifySkipped 供上游观测，绝不阻塞发送链。
         verify = conv_kind != "group"
         result = self.throttler.enqueue({"conv_id": conv_id,
                                          "display_name": display_name,
                                          "text": text, "verify": verify})
+        if conv_kind == "group":
+            result["verifySkipped"] = "group"
         return result, (429 if result.get("reason") == "rate_limited" else 200)
 
 
@@ -128,7 +132,11 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/messages":
             q = parse_qs(u.query)
             limit = min(int((q.get("limit") or ["200"])[0] or 200), 200)
-            self._json(200, self.driver.messages((q.get("since") or [None])[0], limit))
+            # 窗口快照条数（wx 统一窗口模式）：bridge 每轮 poll 传入（面板可热调），
+            # 0 = 关闭窗口采集（兼容旧 bridge）。驱动侧封顶 10。
+            window_size = int((q.get("windowSize") or ["0"])[0] or 0)
+            self._json(200, self.driver.messages((q.get("since") or [None])[0], limit,
+                                                 window_size=window_size))
             return
         self._json(404, {"ok": False, "reason": "not_found"})
 

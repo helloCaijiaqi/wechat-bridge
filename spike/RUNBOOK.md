@@ -86,3 +86,31 @@ cd c:\wechat-bridge\spike
 - 微信升级/重登后 DB 密钥变化——库自动重扫（`WeChatDB()` 初始化时）
 - UIA accessibility gate 被微信重启清零——库按原因码自愈，但首次发送前需窗口前台响应一次
 - 收消息 = 磁盘 DB 解密读，**与桌面/锁屏状态无关**（收永远可用）
+
+## 10. 统一窗口模式与控制台（2026-11-27）
+
+### 窗口快照（私聊+群聊统一）
+
+- 每条上行消息附带同会话最近 N 条上下文（envelope.window，gateway 契约 strictObject；
+  先升级 gateway 再升级 bridge/driver，新旧任意组合不拒收）
+- N 由 bridge 每轮 poll 经 /messages?windowSize=N 传驱动（0 = 关闭）；驱动侧封顶 10
+- gateway 在 prompt 注入「会话最近上下文」块（fallbackPrompt，protocol 令牌仍强制殿后）
+
+### 控制台
+
+- http://127.0.0.1:3200（WX_CONSOLE_PORT 可覆盖）；token 见 state/console-token
+- 设置项：windowSize / 私聊白名单 / 群白名单 / 空名单放行 / 单条最大字数
+- 保存即生效（config.json 原子写 + 内存热更），无需重启
+
+### 白名单语义
+
+- 名单非空：仅名单内会话上行（群在驱动侧还有 @机器人 预过滤叠加）
+- 名单为空：llowAllWhenEmpty=true 全放行（现状默认）；false 全拦
+
+### 运营注意
+
+- UIA 发送通道要求微信主窗口可见（A 模式：禁自动锁屏+关显示器保持）；
+  wxLogin:true 但 uiaReady:false = 窗口不可见，发送将报
+  未找到微信主窗口（消息上行/记忆不受影响）
+- 群发送回读校验暂未启用（wechatauto 群口径未实测）；驱动对群发送返回
+  erifySkipped: "group" 标注，发送链不受阻

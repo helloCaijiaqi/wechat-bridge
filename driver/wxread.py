@@ -154,8 +154,34 @@ class WxReader:
             return True  # P1 开发口径：白名单空=全放行；P2 收紧
         return conv_id in self.group_whitelist
 
+    def _collect_window(self, db, user: str, upto_seq: int, n: int,
+                        exclude_id: str) -> list:
+        """采集同会话最近 n 条消息窗口（wx 统一窗口模式）。
+
+        取 sort_seq < upto_seq 的尾部 n 条（即触发消息之前的上下文，排除触发
+        消息自身），经 _map_message 映射后裁剪为 gateway 契约形状
+        {senderName, text, ts}（ts 秒级；text 截 200 字）。任何异常返回空表——
+        窗口是增强信息，绝不阻塞上行链。"""
+        if n <= 0:
+            return []
+        try:
+            # 水位 seq 是「已见最大 sort_seq」；取其前 n 条 = since_seq 用 upto_seq-n-1
+            msgs = db.get_new_messages(user, since_seq=max(0, upto_seq - n - 1),
+                                       limit=n + 2)
+        except Exception as e:
+            _err(f"窗口采集({user}) 异常：{e}")
+            return []
+        out = []
+        for m in msgs:
+            msg = self._map_message(db, user, m)
+            if msg is None or msg["id"] == exclude_id:
+                continue
+            out.append({"senderName": msg["senderName"], "text": msg["text"][:200],
+                        "ts": msg["ts"]})
+        return out[-n:]
+
     def poll_new(self, since: dict | None = None, limit_per_conv: int = 50,
-                 max_sessions: int = 200) -> tuple:
+                 max_sessions: int = 200, window_size: int = 0) -> tuple:
         """拉全部会话新消息。since=None 用持久化水位。返回 (messages, watermark 令牌)。
         水位推进并持久化（重启不重放）。"""
         db = self.db
@@ -195,6 +221,12 @@ class WxReader:
                     continue
                 if msg["convKind"] == "group" and self.require_at and not msg["atMe"]:
                     continue  # 群 @ 预过滤（4.3）
+                if window_size > 0:
+                    # 统一窗口快照（私聊+群聊）：附触发消息之前的同会话上下文，
+                    # raw.sortSeq 为该消息水位锚点（窗口 = 锚点前 n 条）
+                    msg["window"] = self._collect_window(
+                        db, user, int(msg.get("raw", {}).get("sortSeq") or 0),
+                        window_size, msg["id"])
                 out.append(msg)
 
         out.sort(key=lambda x: (x["ts"], x["id"]))

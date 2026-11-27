@@ -46,6 +46,3 @@
 
       【记忆卫生】
       - 长期记忆由系统在回合结束时自动落库（session-save）；你无需也无法在回合内手动保存。
-- id: deployment
-  name: '@deepseek-ai/dsh-local-deployment'
-  config: {}
