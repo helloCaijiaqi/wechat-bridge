@@ -1,0 +1,21 @@
+2026-11-28 05:44:36 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 05:44:36 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 05:44:36 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 05:44:40 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 05:46:47 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 05:46:47 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 05:46:47 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 05:46:47 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 06:13:29 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 06:13:29 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 06:13:29 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 06:13:29 [wechatauto] [INFO] [guia.py:1153]  自动最小化遮挡窗口 3 个（累计待还原 3 个）
+2026-11-28 06:13:31 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 06:13:32 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 06:13:38 [wechatauto] [DEBUG] [guia.py:2499]  UIA 粘贴尝试 1 草稿检测：True
+2026-11-28 06:14:06 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 06:14:06 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 06:14:06 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 06:14:07 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 06:14:08 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 06:14:14 [wechatauto] [DEBUG] [guia.py:2499]  UIA 粘贴尝试 1 草稿检测：True

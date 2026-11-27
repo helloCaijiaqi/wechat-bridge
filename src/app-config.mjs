@@ -36,6 +36,10 @@ export const APP_CONFIG_DEFAULTS = {
   // 暂停上行（qq socialV2.paused 同语义）：暂停后 pollOnce 直接跳过——驱动侧
   // 水位不推进，消息保留在 DB，恢复后一并上行。下行动作与控制台不受影响。
   paused: false,
+  // 发送图片白名单根目录（qq socialV2.media.fileRoots 同语义）：send_image 的
+  // fileRef 必须落在这些根之内（对齐 memory-mcp mediaDir——AI 只能发记忆层
+  // 持有的媒体）。绝对路径比较。
+  mediaFileRoots: ['c:/memory-mcp/state/data/media'],
 };
 
 let current = null;
@@ -65,6 +69,10 @@ function normalize(raw) {
     cfg.maxTextLength = Math.max(0, Number(raw.maxTextLength) || 0);
     cfg.ownerWxid = String(raw.ownerWxid ?? '').trim();
     cfg.paused = raw.paused === true;
+    cfg.mediaFileRoots = idList(raw.mediaFileRoots).map((s) => {
+      try { return path.resolve(s); } catch { return s; }
+    });
+    if (cfg.mediaFileRoots.length === 0) cfg.mediaFileRoots = ['c:/memory-mcp/state/data/media'];
   }
   return cfg;
 }

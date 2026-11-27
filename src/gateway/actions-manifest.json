@@ -73,6 +73,21 @@
           "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 }
         }
       }
+    },
+    {
+      "type": "send_image",
+      "summary": "发送图片（多媒体记忆层发送适配；fileRef 限白名单媒体目录 / url / base64 三源 + caption 配文）",
+      "kind": "write",
+      "wired": true,
+      "payloadSchema": {
+        "type": "object",
+        "properties": {
+          "fileRef": { "type": "string", "maxLength": 1024, "description": "本地图片路径（限白名单媒体目录）" },
+          "url": { "type": "string", "maxLength": 2048, "description": "https 图片地址" },
+          "base64": { "type": "string", "maxLength": 10485760, "description": "图片 base64 内容（≤7MB 解码后）" },
+          "caption": { "type": "string", "maxLength": 300, "description": "随图配文（独立文本消息发送）" }
+        }
+      }
     }
   ]
 }

@@ -67,6 +67,31 @@ export function toInboundEnvelope(msg, { adapterId } = {}) {
       text,
     },
   };
+  // 媒体管道 v3（2026-11-28 对齐 qq）：driver 已把图片解密落盘 memory 共享目录
+  // （ma_ 内容寻址），text 里原位嵌 [图片|ma_xxx] 占位符。信封两处带媒体：
+  //   message.media —— 旧格式并存（kind/id/fileRef/size，max 16，strictObject
+  //                    契约字段名 size；driver 给的 bytes 映射过来）
+  //   顶层 media —— 媒体指导清单（hashId→fileRef，max 64）：网关扫描占位符后
+  //                    按此登记记忆层（memory-ingest observeInbound），DSH 经
+  //                    memory 识别工具看图。任何一项失败仅丢清单项不丢消息。
+  const rawMedia = Array.isArray(msg?.media) ? msg.media : [];
+  const valid = rawMedia
+    .filter((m) => m && typeof m.id === 'string' && /^ma_[0-9a-f]{12}$/.test(m.id)
+      && typeof m.fileRef === 'string' && m.fileRef)
+    .slice(0, 16);
+  if (valid.length > 0) {
+    envelope.message.media = valid.map((m) => ({
+      kind: 'image',
+      id: m.id,
+      fileRef: String(m.fileRef).slice(0, 1024),
+      ...(Number.isFinite(Number(m.bytes)) && Number(m.bytes) > 0 ? { size: Number(m.bytes) } : {}),
+    }));
+    envelope.media = valid.map((m) => ({
+      id: m.id,
+      kind: 'image',
+      fileRef: String(m.fileRef).slice(0, 1024),
+    }));
+  }
   // 会话窗口快照（wx 统一窗口模式）：驱动采集的同会话最近 N 条上下文。
   // 字段形状与 gateway inboundSchema.window 契约逐字段对齐（strictObject）；
   // 旧驱动不给 window 时缺省，新旧任意组合不拒收。

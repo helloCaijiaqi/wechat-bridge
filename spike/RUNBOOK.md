@@ -151,3 +151,13 @@ cd c:\wechat-bridge\spike
 | 仍不做（平台/架构限制） | 📌 | AI 自管唤醒体系（wait/set_wake/proactive/mark_read/social_state）、真引用/@/poke/语音库、图片发送（UIA 剪贴板方案待验证） |
 
 实测待办：微信 PC 客户端开窗（当前 uiaReady=false）后发消息验证——窗口注入（12条×2000字不再被拒）、/status 命令、面板会话表格出现记录、get_recent 工具调用。
+
+## 13. 图片能力全链路（2026-11-28 第三轮，对齐 qq 媒体管道）
+
+| 链路 | 状态 | 说明 |
+|---|---|---|
+| 接收图片（识别） | ✅ 真机待确认 | wxread `_extract_image`：WeChatDB 图片行 → MediaDownloader.download_image(tier=best，只读本机) 解密 → `media/wx/img/ma_<id>.in.<ext>` 内容寻址落盘（qq mediaIdFromHash 同规则）→ text 嵌 `[图片\|ma_xxx]` 占位符（与 memory-mcp MEDIA_PLACEHOLDER_RE 同源）→ 信封 message.media + 顶层 mediaGuide 清单 → 网关 memory-ingest 登记记忆层 → DSH 经 chat_media_describe 看图。失败一律降级 `[图片]` 文本 |
+| 发送图片 | ✅ 真机闭环 | chat_image_send → gateway media-send convertSend（wx 分支，与 qq 共用 image 转换）→ 桥 send_image（fileRef 白名单 mediaFileRoots / https url / base64 三源归一 + caption 独立文本）→ driver /send-image → **CF_DIB 位图剪贴板**（`_BitmapPasteChat` 覆写 copy_files_to_clipboard——库默认 CF_HDROP 实测发成文件卡片，位图才是图片气泡）→ 真机闭环验证（type=图片 → 解密 → ma_ 落盘） |
+| 装配 | ✅ | wx 六动作（发送四+读取两）→ 6 tools；gateway contracts media 契约通用无需改动 |
+| 预设 | ✅ | wx-chat agent.cordis.yml：占位符口径（chat_media_describe 看图）+ chat_image_send 协议 |
+| 已知限制 | 📌 | 图片解密依赖密钥缓存（首图可能触发内存扫描秒级）；本机无 .dat 档（对方发图未点开）时收不到原图（tier=best 降缩略图）；GIF 动图发送取首帧（位图无动图语义）；图片 DB 回读校验未启用（sender_id=2 文本口径，待验） |

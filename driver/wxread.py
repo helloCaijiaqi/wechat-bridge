@@ -10,15 +10,34 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import sys
 import threading
 import time
 
 from wechatauto import WeChatDB
+from wechatauto.media import MediaDownloader
 
 DEFAULT_SKIP_USERS = {"newsapp", "weixin", "floatbottle", "qmessage"}
+
+# 2026-11-28 图片接收（对齐 qq media-placeholder 范式）：
+# - 落盘共享目录 media/wx/img（与 qq 的 media/qq 同构，memory-mcp 媒体层同树）
+# - 命名 ma_<id>.in.<ext>，id = ma_ + sha1(sha256hex)[:12]（内容寻址，与 qq
+#   mediaIdFromHash 同规则——同图同 id，memory 层只认 id 不认类型词）
+# - 提取失败一律降级为 [图片] 文本占位（qq 同款降级纪律），绝不阻塞上行主链
+MEDIA_SHARED_DIR = os.environ.get(
+    "WX_MEDIA_DIR", r"C:\memory-mcp\state\data\media\wx\img")
+MEDIA_STAGING_DIR = os.path.join(MEDIA_SHARED_DIR, ".staging")
+MAX_MEDIA_BYTES = 50 * 1024 * 1024  # 对齐 qq MAX_MEDIA_BYTES
+
+
+def media_id_from_bytes(data: bytes) -> str:
+    """ma_<id>：sha256 hex → sha1 前 12 位（与 qq mediaIdFromHash 同规则）。"""
+    sha256hex = hashlib.sha256(data).hexdigest()
+    return "ma_" + hashlib.sha1(sha256hex.encode()).hexdigest()[:12]
 
 
 def _err(msg: str) -> None:
@@ -48,6 +67,21 @@ class WxReader:
         self._lock = threading.Lock()
         self._wm_path = os.path.join(state_dir, "watermark.json")
         self._watermark = self._load_watermark()
+        self._downloader: MediaDownloader | None = None  # 图片解密（懒加载，跟 db 生命周期）
+        self._media_cache: dict = {}  # msg_id → media 项（窗口/重复拉取免重复解密）
+
+    @property
+    def downloader(self) -> MediaDownloader | None:
+        """图片解密器（懒加载；db 不可用时 None）。密钥三源：cfgDword 派生 →
+        本地缓存 → Weixin.exe 内存扫描（首图无密钥时可能秒级，之后缓存）。"""
+        with self._lock:
+            if self._downloader is None and self._db is not None:
+                try:
+                    os.makedirs(MEDIA_STAGING_DIR, exist_ok=True)
+                    self._downloader = MediaDownloader(self._db, save_dir=MEDIA_STAGING_DIR)
+                except Exception as e:
+                    _err(f"MediaDownloader 初始化失败: {type(e).__name__}: {e}")
+            return self._downloader
 
     @property
     def db(self) -> WeChatDB | None:
@@ -128,6 +162,59 @@ class WxReader:
     def _conv_kind(user: str) -> str:
         return "group" if user.endswith("@chatroom") else "private"
 
+    def _extract_image(self, db: WeChatDB, conv_id: str, m: dict) -> dict | None:
+        """图片消息 → 解密落盘 memory 共享目录，返回 {kind,id,fileRef} 或 None。
+
+        只读本机已有档位（tier='best'：原图 _h.dat > 压缩版 .dat > 缩略图），
+        绝不驱动微信界面下载——本机没有 .dat 就降级占位。内容寻址命名（同图
+        同 id 复用），成功后清理 staging。任何异常返回 None（降级纪律）。"""
+        local_id = m.get("local_id")
+        if not local_id:
+            return None
+        cache_key = f"{conv_id}:{m.get('shard', 'x')}:{local_id}"
+        hit = self._media_cache.get(cache_key)
+        if hit and os.path.isfile(hit.get("fileRef") or ""):
+            return hit
+        md = self.downloader
+        if md is None:
+            return None
+        src = None
+        try:
+            src = md.download_image(conv_id, int(local_id), save_dir=MEDIA_STAGING_DIR,
+                                    tier="best", shard=m.get("shard") or None)
+        except Exception as e:
+            # ImageKeyUnavailable（密钥未缓存且扫描失败）等——降噪落盘，主链不受影响
+            _err(f"图片提取 {conv_id}/{local_id} 失败: {type(e).__name__}: {e}"[:180])
+            return None
+        if not src or not os.path.isfile(src):
+            return None
+        try:
+            with open(src, "rb") as f:
+                data = f.read()
+            os.remove(src)  # staging 一次性：读走即删，防目录膨胀
+            if not data or len(data) > MAX_MEDIA_BYTES:
+                return None
+            mid = media_id_from_bytes(data)
+            ext = os.path.splitext(src)[1].lower() or ".bin"
+            os.makedirs(MEDIA_SHARED_DIR, exist_ok=True)
+            dest = os.path.join(MEDIA_SHARED_DIR, f"{mid}.in{ext}")
+            if not os.path.isfile(dest):  # 内容寻址：同图复用唯一份
+                with open(dest, "wb") as f:
+                    f.write(data)
+            item = {"kind": "image", "id": mid, "fileRef": dest, "bytes": len(data)}
+            if len(self._media_cache) > 512:
+                self._media_cache.clear()  # 简单防膨胀
+            self._media_cache[cache_key] = item
+            return item
+        except Exception as e:
+            _err(f"图片落盘 {conv_id}/{local_id} 失败: {type(e).__name__}: {e}"[:180])
+            try:
+                if src and os.path.isfile(src):
+                    os.remove(src)
+            except Exception:
+                pass
+            return None
+
     def _map_message(self, db: WeChatDB, conv_id: str, m: dict) -> dict | None:
         content = m.get("content") or ""
         mtype = m.get("type") or ""
@@ -137,7 +224,18 @@ class WxReader:
         text = content
         if is_group and ":\n" in content:
             text = content.split(":\n", 1)[1]
-        if mtype not in ("文本", "Text"):
+
+        # 图片消息：解密落盘 + ma_ 占位符原位替换（对齐 qq 入站范式）；失败降级
+        # [图片] 前缀。占位符 id 随后经 memory-mcp 识别工具（chat_media_describe）看图。
+        media_items: list = []
+        if mtype == "图片" and m.get("local_id"):
+            item = self._extract_image(db, conv_id, m)
+            if item:
+                media_items.append(item)
+                text = f"[图片|{item['id']}]"
+            else:
+                text = "[图片]"
+        elif mtype not in ("文本", "Text"):
             text = f"[{mtype}] {text}".strip()
 
         sender_wxid = m.get("sender_username") or ""
@@ -161,6 +259,9 @@ class WxReader:
             "senderName": (sender_name or "")[:64],
             "text": text[:8000],
             "atMe": at_me,
+            # media 元数据（图片提取成功时非空）：桥侧转信封 media refs + 落库存
+            # fileRef；窗口快照条目不带 media（占位符 id 已内嵌 text）。
+            **({"media": media_items} if media_items else {}),
             "raw": {"type": mtype, "sortSeq": m.get("sort_seq")},
         }
 
@@ -223,6 +324,7 @@ class WxReader:
                 with self._lock:
                     _err("连续 5 次失败，强制重建 WeChatDB 连接")
                     self._db = None
+                    self._downloader = None  # 跟 db 生命周期一起重建
                 self._sess_fail = 0
             return [], self.watermark_token()
 

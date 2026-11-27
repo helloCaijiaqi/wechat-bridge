@@ -152,15 +152,15 @@ await test('批次文本合并：群聊或多人时带 [senderName] 前缀', () 
 });
 
 // ── 清单 ─────────────────────────────────────────────────────────────────────
-await test('wx manifest：结构合法、platform=wx、发送三动作+读取两动作', () => {
+await test('wx manifest：结构合法、platform=wx、六动作（发送四+读取两）', () => {
   const { manifest, error } = loadActionsManifest({ logger: () => {} });
   assert.ok(manifest, `清单可加载: ${error}`);
   const verdict = validateActionsManifest(manifest);
   assert.deepEqual(verdict.errors, [], `清单校验错误: ${verdict.errors?.join('; ')}`);
   assert.equal(manifest.platform, 'wx');
   const types = manifest.actions.map((a) => a.type).sort();
-  // 2026-11-28 读取工具对齐 qq：get_recent / get_unread（kind=read，透传驱动查询）
-  assert.deepEqual(types, ['get_recent', 'get_unread', 'reply', 'send_message', 'send_text']);
+  // 2026-11-28 读取工具（get_recent/get_unread）+ 图片发送（send_image）对齐 qq
+  assert.deepEqual(types, ['get_recent', 'get_unread', 'reply', 'send_image', 'send_message', 'send_text']);
 });
 
 // ── 动作分发（验签/幂等/执行） ────────────────────────────────────────────────
@@ -288,6 +288,106 @@ await test('未声明动作 → E_UNSUPPORTED（清单外拒绝）', async () =>
   const receipt = await dispatch({ envelope: env, sign: signEnvelope(SECRET, JSON.stringify(env)) });
   assert.equal(receipt.ok, false);
   assert.match(receipt.error?.message ?? '', /does not support|not enabled/);
+});
+
+await test('send_image handler：fileRef 白名单校验 + url/base64 落临时文件（假驱动）', async () => {
+  const os = await import('node:os');
+  const fsp = await import('node:fs/promises');
+  const pathMod = await import('node:path');
+  // 假驱动 /send-image + /send：分端点记录，图片「发送成功即删」（模拟 driver）
+  const sendImageCalls = [];
+  const sendTextCalls = [];
+  const server = http.createServer((req, res) => {
+    const endpoint = req.url || '';
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      const body = JSON.parse(raw || '{}');
+      if (endpoint === '/send-image') {
+        sendImageCalls.push(body);
+        if (body.image) {
+          try { if (require('node:fs').existsSync(body.image)) require('node:fs').unlinkSync(body.image); } catch { /* 忽略 */ }
+        }
+      } else {
+        sendTextCalls.push(body);
+      }
+      const out = JSON.stringify({ ok: true, channel: 'uia', verified: false });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(out) });
+      res.end(out);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const wx = createWxActionHandlers({ driverUrl: `http://127.0.0.1:${port}`, logger: () => {} });
+  try {
+    // ① 白名单外 fileRef 拒绝（E_BAD_REQUEST），不触达驱动
+    const r1 = await wx.handlers.send_image({ conversationId: 'wxid_x', kind: 'private', payload: { fileRef: 'C:/Windows/notepad.exe' } });
+    assert.equal(r1.ok, false);
+    assert.equal(r1.error.code, 'E_BAD_REQUEST');
+    assert.match(r1.error.message, /白名单/);
+    assert.equal(sendImageCalls.length, 0);
+    // ② 白名单内临时 png → 触达驱动、图片路径传递
+    const root = pathMod.resolve('c:/memory-mcp/state/data/media');
+    await fsp.mkdir(root, { recursive: true }).catch(() => {});
+    const imgPath = pathMod.join(root, `test-${Date.now()}.png`);
+    await fsp.writeFile(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    const r2 = await wx.handlers.send_image({ conversationId: 'wxid_x', kind: 'private', payload: { fileRef: imgPath } });
+    assert.equal(r2.ok, true, `白名单内应发送成功: ${JSON.stringify(r2).slice(0, 160)}`);
+    assert.equal(sendImageCalls.at(-1).image, imgPath);
+    await fsp.unlink(imgPath).catch(() => {});
+    // ③ base64 来源落临时文件 + caption 拆独立文本任务
+    const r3 = await wx.handlers.send_image({
+      conversationId: 'wxid_x', kind: 'private',
+      payload: { base64: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'), caption: '看这张' },
+    });
+    assert.equal(r3.ok, true);
+    assert.match(sendImageCalls.at(-1).image || '', /wx-send-.*\.png$/);
+    assert.equal(sendTextCalls.at(-1).text, '看这张', 'caption 走独立文本任务');
+    assert.equal(sendTextCalls.at(-1).convId, 'wxid_x');
+    // ④ 白名单内存在但非图片扩展名 → 扩展名拒绝（先于不存在判定：文件要真实存在）
+    const txtPath = pathMod.join(root, `test-${Date.now()}.txt`);
+    await fsp.writeFile(txtPath, 'not an image');
+    const r4 = await wx.handlers.send_image({ conversationId: 'wxid_x', kind: 'private', payload: { fileRef: txtPath } });
+    assert.equal(r4.ok, false);
+    assert.match(r4.error.message, /扩展名/);
+    await fsp.unlink(txtPath).catch(() => {});
+  } finally {
+    server.close();
+  }
+});
+
+await test('信封 media：driver media 元数据 → message.media + 顶层 media 清单（契约对齐）', async () => {
+  const { toInboundEnvelope } = await import('../src/chat/sanitize.js');
+  const base = { id: 's:1', ts: 1, convKind: 'private', convId: 'wxid_x', senderId: 'wxid_x', senderName: '甲', text: '[图片|ma_0123456789ab]' };
+  // 无媒体：两处字段都不出现（strictObject 拒绝空数组歧义）
+  const plain = toInboundEnvelope(base, { adapterId: 'a' });
+  assert.equal(plain.message.media, undefined);
+  assert.equal(plain.media, undefined);
+  // 有媒体：message.media（size 映射）+ 顶层 mediaGuide 清单
+  const env = toInboundEnvelope({
+    ...base,
+    media: [{ kind: 'image', id: 'ma_0123456789ab', fileRef: 'c:/memory-mcp/state/data/media/wx/img/ma_0123456789ab.in.jpg', bytes: 2048 }],
+  }, { adapterId: 'a' });
+  assert.equal(env.message.media.length, 1);
+  assert.equal(env.message.media[0].kind, 'image');
+  assert.equal(env.message.media[0].size, 2048, 'driver bytes → 契约 size');
+  assert.equal(env.media.length, 1);
+  assert.equal(env.media[0].id, 'ma_0123456789ab');
+  assert.equal(env.media[0].fileRef, 'c:/memory-mcp/state/data/media/wx/img/ma_0123456789ab.in.jpg');
+  // 坏 id / 缺 fileRef：整项过滤（不拒收整条消息）
+  const bad = toInboundEnvelope({
+    ...base,
+    media: [{ kind: 'image', id: 'not-ma-id', fileRef: 'x' }, { kind: 'image', id: 'ma_0123456789ab' }],
+  }, { adapterId: 'a' });
+  assert.equal(bad.message.media, undefined, '无有效媒体项时字段缺省');
+  assert.equal(bad.media, undefined);
+  // >16 项截断（契约 max 16）
+  const many = Array.from({ length: 20 }, (_, i) => ({
+    kind: 'image', id: `ma_${String(i).padStart(12, '0')}`, fileRef: `c:/m/${i}.jpg`, bytes: 1,
+  }));
+  const envMany = toInboundEnvelope({ ...base, media: many }, { adapterId: 'a' });
+  assert.equal(envMany.message.media.length, 16);
+  assert.equal(envMany.media.length, 16);
 });
 
 // ── config（platform 缺省 wx） ────────────────────────────────────────────────

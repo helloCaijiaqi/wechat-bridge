@@ -114,6 +114,30 @@ class Driver:
             result["verifySkipped"] = "group"
         return result, (429 if result.get("reason") == "rate_limited" else 200)
 
+    def send_image(self, body: dict) -> tuple:
+        """图片发送（2026-11-28，对齐 qq send_image）：桥侧已完成三源归一
+        （fileRef 白名单 / url 下载 / base64），驱动只收**本地路径** + 走同一
+        发送队列（同一错峰纪律）。caption 由桥拆成独立文本任务——微信无
+        「图+文」原子发送。图片用完即删（桥侧临时文件）。"""
+        conv_id = str(body.get("convId") or "").strip()
+        conv_kind = str(body.get("convKind") or "").strip()
+        image = str(body.get("image") or "").strip()
+        if not conv_id or not image:
+            return {"ok": False, "reason": "bad_request: convId/image required"}, 400
+        if not os.path.isfile(image):
+            return {"ok": False, "reason": "bad_request: image 路径不存在"}, 400
+        if not self.reader.login_ok():
+            return {"ok": False, "reason": "wx_not_logged_in"}, 503
+        display_name = self.reader.resolve_display_name(conv_id)
+        verify = False  # 图片回读口径未验（DB 回读 sender_id=2 是文本惯例）——
+        #                 不阻塞发送链，真机验证后再启用
+        result = self.throttler.enqueue({"conv_id": conv_id,
+                                         "display_name": display_name,
+                                         "image": image, "text": "", "verify": verify})
+        if conv_kind == "group":
+            result["verifySkipped"] = "group"
+        return result, (429 if result.get("reason") == "rate_limited" else 200)
+
 
 class Handler(BaseHTTPRequestHandler):
     driver: Driver = None  # 由 main 注入
@@ -211,7 +235,8 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def do_POST(self):
-        if urlparse(self.path).path != "/send":
+        path_name = urlparse(self.path).path
+        if path_name not in ("/send", "/send-image"):
             self._json(404, {"ok": False, "reason": "not_found"})
             return
         try:
@@ -221,11 +246,21 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "reason": f"bad_json: {type(e).__name__}"})
             return
         try:
-            payload, code = self.driver.send(body)
+            # /send-image：图片文件发送成功即删（桥侧临时文件，单一份在 memory
+            # 白名单根或临时目录）——失败保留供排障/重试。
+            payload, code = (self.driver.send_image(body) if path_name == "/send-image"
+                             else self.driver.send(body))
+            if path_name == "/send-image" and payload.get("ok"):
+                try:
+                    img = str(body.get("image") or "")
+                    if img and os.path.isfile(img):
+                        os.remove(img)
+                except Exception:
+                    pass
         except Exception as e:
             # 2026-11-28 兜底：与 do_GET 同口径（异常落盘 + 500）
             from wxread import _err
-            _err(f"POST /send handler 异常: {type(e).__name__}: {e}")
+            _err(f"POST {path_name} handler 异常: {type(e).__name__}: {e}")
             payload, code = {"ok": False, "reason": f"{type(e).__name__}: {e}"}, 500
         self._json(code, payload)
 
