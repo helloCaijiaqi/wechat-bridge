@@ -9,6 +9,7 @@ import { createHmac, createHash } from 'node:crypto';
 process.env.WX_APP_CONFIG_PATH = `${process.env.TEMP ?? '/tmp'}/wxb-test-config-${process.pid}.json`;
 
 const { sanitizeText, toInboundEnvelope } = await import('../src/chat/sanitize.js');
+const { mergeBatchText } = await import('../src/chat/batch.js');
 const { createGatewayActionsHandler } = await import('../src/gateway/gateway-actions.mjs');
 const { loadActionsManifest, validateActionsManifest } = await import('../src/gateway/actions-manifest.mjs');
 const { createWxActionHandlers } = await import('../src/gateway/action-handlers.mjs');
@@ -51,17 +52,20 @@ await test('信封映射：gateway inboundSchema 契约形状（v/traceId/conver
 // ── 统一窗口模式 ─────────────────────────────────────────────────────────────
 
 await test('窗口透传：window 字段映射契约形状（senderName/text/ts）', () => {
+  loadAppConfig({ logger: () => {} });
+  saveAppConfig({ windowMaxChars: 2000, windowBudgetChars: 6000 });
   const g = toInboundEnvelope({
     id: '3:9', ts: 5, convKind: 'group', convId: '123@chatroom',
     senderId: 'w1', senderName: '甲', text: 'hi', atMe: true,
     window: [
       { senderName: '乙', text: '刚才群里聊到午饭', ts: 1795753000 },
-      { senderName: '丙', text: 'x'.repeat(500), ts: 1795753100 },
+      { senderName: '丙', text: 'x'.repeat(2500), ts: 1795753100 },
     ],
   }, { adapterId: 'wx-main' });
   assert.equal(g.window.length, 2);
   assert.deepEqual(g.window[0], { senderName: '乙', text: '刚才群里聊到午饭', ts: 1795753000 });
-  assert.ok(g.window[1].text.length <= 200, '单条截断 200 字');
+  assert.ok(g.window[1].text.length <= 2000, '单条截断 2000 字（qq 快照口径）');
+  saveAppConfig({ windowSize: 12 });
 });
 
 await test('窗口缺省：旧驱动无 window 时信封不带该字段（契约向后兼容）', () => {
@@ -69,36 +73,81 @@ await test('窗口缺省：旧驱动无 window 时信封不带该字段（契约
   assert.equal(p.window, undefined);
 });
 
-await test('窗口超限：>10 条截到前 10 条', () => {
-  const many = Array.from({ length: 15 }, (_, i) => ({ senderName: `u${i}`, text: `m${i}`, ts: i }));
+await test('窗口超限：>100 条截到前 100 条（qq wakeMessageLimit 上限口径）', () => {
+  loadAppConfig({ logger: () => {} });
+  saveAppConfig({ windowBudgetChars: 20000 }); // 大预算避免预算裁剪干扰断言
+  const many = Array.from({ length: 120 }, (_, i) => ({ senderName: `u${i}`, text: `m${i}`, ts: i }));
   const g = toInboundEnvelope({ id: '1:1', convKind: 'private', convId: 'w', text: 't', window: many }, { adapterId: 'a' });
-  assert.equal(g.window.length, 10);
+  assert.equal(g.window.length, 100);
+  saveAppConfig({ windowBudgetChars: 6000, windowSize: 12 });
+});
+
+await test('窗口总预算：6000 字预算内老消息优先，超预算截断（qq buildWakeSnapshotV2 同款）', () => {
+  loadAppConfig({ logger: () => {} });
+  saveAppConfig({ windowBudgetChars: 600, windowMaxChars: 2000 });
+  // 每条 cost ≈ senderName(6) + text(100) + 20 ≈ 126 字符 → 预算 600 约容纳 4 条
+  const many = Array.from({ length: 10 }, (_, i) => ({
+    senderName: 'user01', text: 'x'.repeat(100), ts: i,
+  }));
+  const g = toInboundEnvelope({ id: '1:1', convKind: 'private', convId: 'w', text: 't', window: many }, { adapterId: 'a' });
+  assert.ok(g.window.length >= 3 && g.window.length <= 5, `预算裁剪后保留旧消息（实际 ${g.window.length} 条）`);
+  assert.equal(g.window[0].ts, 0, '保留的是最旧的消息（老消息优先）');
+  saveAppConfig({ windowBudgetChars: 6000, windowMaxChars: 2000, windowSize: 12 });
 });
 
 // ── 运行态配置（面板热更）────────────────────────────────────────────────────
 
-await test('白名单判定：空名单按 allowAllWhenEmpty，非空名单精确匹配', () => {
+await test('白名单判定：deny 优先于 allow，空名单按 allowAllWhenEmpty', () => {
   loadAppConfig({ logger: () => {} }); // 缺省（无 config.json 时用默认值）
-  saveAppConfig({ allowPrivate: [], allowGroup: [], allowAllWhenEmpty: true });
+  saveAppConfig({ allowPrivate: [], allowGroup: [], denyPrivate: [], denyGroup: [], allowAllWhenEmpty: true });
   assert.equal(isConversationAllowed('private', 'wxid_any'), true, '空名单+放行开关=全放行');
-  saveAppConfig({ allowPrivate: [], allowGroup: [], allowAllWhenEmpty: false });
+  saveAppConfig({ allowPrivate: [], allowGroup: [], denyPrivate: [], denyGroup: [], allowAllWhenEmpty: false });
   assert.equal(isConversationAllowed('private', 'wxid_any'), false, '空名单+不放行=全拦');
   assert.equal(isConversationAllowed('group', '123@chatroom'), false);
-  saveAppConfig({ allowPrivate: ['wxid_a'], allowGroup: ['1@chatroom', '2@chatroom'] });
+  saveAppConfig({
+    allowPrivate: ['wxid_a', 'wxid_b'], allowGroup: ['1@chatroom', '2@chatroom'],
+    denyPrivate: ['wxid_b'], denyGroup: ['2@chatroom'],
+  });
   assert.equal(isConversationAllowed('private', 'wxid_a'), true);
-  assert.equal(isConversationAllowed('private', 'wxid_b'), false, '非名单私聊拦截');
-  assert.equal(isConversationAllowed('group', '2@chatroom'), true);
+  assert.equal(isConversationAllowed('private', 'wxid_b'), false, 'deny 优先于 allow（qq allowed 同款）');
+  assert.equal(isConversationAllowed('group', '1@chatroom'), true);
+  assert.equal(isConversationAllowed('group', '2@chatroom'), false, '群 deny 命中拒绝');
   assert.equal(isConversationAllowed('group', '9@chatroom'), false, '非名单群拦截');
 });
 
-await test('配置归一化：windowSize 封顶 10、非法输入回落默认', () => {
-  const cfg = saveAppConfig({ windowSize: 99, maxTextLength: -5 });
-  assert.equal(cfg.windowSize, 10, 'windowSize 封顶 10');
+await test('配置归一化：窗口参数 clamp 对齐 qq、非法输入回落默认', () => {
+  const cfg = saveAppConfig({ windowSize: 500, maxTextLength: -5, windowMaxChars: 99, windowBudgetChars: 1 });
+  assert.equal(cfg.windowSize, 100, 'windowSize 封顶 100');
   assert.equal(cfg.maxTextLength, 0, '非法数值回落 0（不限）');
+  assert.equal(cfg.windowMaxChars, 100, '单条字数下限 100');
+  assert.equal(cfg.windowBudgetChars, 500, '总预算下限 500（qq clamp 口径）');
   const bad = saveAppConfig({ windowSize: 'abc' });
-  assert.equal(bad.windowSize, 0, '字符串数字回落 0');
+  assert.equal(bad.windowSize, 0, '字符串数字回落 0（关闭）');
   // 恢复默认，避免污染后续用例
-  saveAppConfig({ windowSize: 10 });
+  saveAppConfig({ windowSize: 12, windowMaxChars: 2000, windowBudgetChars: 6000, maxTextLength: 500 });
+});
+
+// ── 连发批次合并（qq batchWindowMs 同款语义）─────────────────────────────────
+
+await test('批次文本合并：私聊同人多行拼接不带前缀', () => {
+  const out = mergeBatchText([
+    { senderName: 'sebasi', text: '在吗' },
+    { senderName: 'sebasi', text: '帮我看看那个东西' },
+  ], 'private');
+  assert.equal(out, '在吗\n帮我看看那个东西');
+});
+
+await test('批次文本合并：群聊或多人时带 [senderName] 前缀', () => {
+  const group = mergeBatchText([
+    { senderName: '甲', text: '中午吃什么' },
+    { senderName: '乙', text: '火锅' },
+  ], 'group');
+  assert.equal(group, '[甲] 中午吃什么\n[乙] 火锅');
+  const multi = mergeBatchText([
+    { senderName: '甲', text: 'a' },
+    { senderName: '乙', text: 'b' },
+  ], 'private');
+  assert.equal(multi, '[甲] a\n[乙] b', '私聊多人也带前缀');
 });
 
 // ── 清单 ─────────────────────────────────────────────────────────────────────

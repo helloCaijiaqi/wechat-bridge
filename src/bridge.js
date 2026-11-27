@@ -14,6 +14,7 @@
  */
 import http from 'node:http';
 import path from 'node:path';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { loadGatewayConfig, gatewayConfigPath } from './core/gateway-config.mjs';
@@ -23,6 +24,7 @@ import { createGatewayActionsHandler } from './gateway/gateway-actions.mjs';
 import { loadActionsManifest } from './gateway/actions-manifest.mjs';
 import { createWxActionHandlers } from './gateway/action-handlers.mjs';
 import { toInboundEnvelope } from './chat/sanitize.js';
+import { mergeBatchText as batchMergeText } from './chat/batch.js';
 import { loadAppConfig, getAppConfig, onAppConfigChange, isConversationAllowed } from './app-config.mjs';
 import { startConsoleServer } from './console.mjs';
 
@@ -35,7 +37,15 @@ const POLL_INTERVAL_MS = Number(process.env.WX_POLL_INTERVAL_MS ?? 2_000);
 const POLL_MAX_BACKOFF_MS = Number(process.env.WX_POLL_MAX_BACKOFF_MS ?? 30_000);
 const ACTIONS_PORT = Number(process.env.WX_ACTIONS_PORT ?? 7193);
 const CONSOLE_PORT = Number(process.env.WX_CONSOLE_PORT ?? 3200);
-const log = (line) => console.log(`[bridge] ${new Date().toISOString()} ${line}`);
+const log = (() => {
+  // 2026-11-28 双写落盘：Hidden 启动无重定向时 stdout 丢失（实测 poll 静默故障
+  // 6 小时无人知晓）——console 之外追加写 state/bridge.log。
+  const logPath = path.join(ROOT, 'state', 'bridge.log');
+  return (line) => {
+    console.log(line);
+    try { fs.appendFileSync(logPath, `${line}\n`); } catch { /* 日志失败不影响主链 */ }
+  };
+})();
 
 // ── 动作面（清单驱动） ───────────────────────────────────────────────────────
 const wxActions = createWxActionHandlers({
@@ -173,40 +183,103 @@ function ensureWakeConfig(envelope) {
     reason: 'wx 平台出厂策略：私聊/群@全响应（群消息驱动侧只上行 @我 的）',
   }).then((r) => {
     if (!r?.ok) WAKE_DECLARED.delete(sessionKey);
-    log(`wake config ${r?.ok ? '已声明' : `声明失败: ${r?.error ?? 'unknown'}`}: ${sessionKey}`);
+    // gateway state off 是配置态而非故障：每条消息重试必然再失败，静默跳过
+    // 防刷屏（2026-11-28 实测噪音源；实际 error 文本为「gateway state is off」
+    // 不带 E_DISABLED 前缀，按文本匹配）；state 开启后下轮自然声明成功。
+    const disabled = String(r?.error ?? '').includes('state is off');
+    if (!disabled) log(`wake config ${r?.ok ? '已声明' : `声明失败: ${r?.error ?? 'unknown'}`}: ${sessionKey}`);
   }).catch((error) => {
     WAKE_DECLARED.delete(sessionKey); // 失败允许下轮重试
-    log(`wake config 声明异常（下轮重试）: ${error?.message ?? error}`);
+    if (!String(error?.message ?? '').includes('state is off')) {
+      log(`wake config 声明异常（下轮重试）: ${error?.message ?? error}`);
+    }
   });
+}
+
+// ── 连发批次合并（对齐 qq batchWindowMs=8000 语义）───────────────────────────
+// 首条消息入 per-会话缓冲并启动 8s 定时；窗口内后续消息并入同一缓冲；到点合并
+// 为一条上行（text 多行拼接、window 取最后一条——驱动窗口快照天然含批次前序）。
+// 取舍：缓冲在内存，水位照常推进——8s 窗口内进程崩溃可能丢窗口内消息（概率低，
+// qq 同款取舍）；上行失败整批重新入缓冲重试，不丢。
+const BATCH_WINDOW_MS = Number(process.env.WX_BATCH_WINDOW_MS ?? 8_000);
+const batchBuffers = new Map(); // convKey -> { msgs, timer }
+
+/** 批次文本合并（纯函数实现在 chat/batch.js） */
+const mergeBatchText = batchMergeText;
+
+function deliverBatch(msgs) {
+  const last = msgs[msgs.length - 1];
+  const kind = last?.convKind === 'group' ? 'group' : 'private';
+  const convKey = `${kind}:${String(last?.convId ?? '')}`;
+  const envelope = toInboundEnvelope(last, { adapterId: cfg.adapterId });
+  if (msgs.length > 1) {
+    envelope.message.text = mergeBatchText(msgs, kind);
+    envelope.message.id = String(last?.id ?? envelope.message.id);
+  }
+  return deliverEnvelope(envelope, `batch(${msgs.length}条)`).then((result) => {
+    // 网关拒绝/网络失败：整批 2s 后重试（网关按 message.id 幂等，不丢消息；
+    // 毒丸 E_SCHEMA 除外——重投不可能成功）
+    if (result?.ok === false && !String(result?.error ?? '').includes('E_SCHEMA')
+        && !batchBuffers.has(convKey)) {
+      const buf = { msgs, timer: null };
+      buf.timer = setTimeout(() => {
+        batchBuffers.delete(convKey);
+        deliverBatch(buf.msgs).catch((e) => log(`批次重试异常: ${e?.message ?? e}`));
+      }, 2_000);
+      buf.timer.unref?.();
+      batchBuffers.set(convKey, buf);
+      log(`批次整批重新入缓冲（2s 后重试）: ${convKey} (${msgs.length}条)`);
+    }
+  });
+}
+
+async function deliverEnvelope(envelope, tag = '') {
+  ensureWakeConfig(envelope);
+  const result = await client.inbound(envelope);
+  if (result?.ok) {
+    // window=N 条：窗口链路观测点——持续为无字段说明驱动侧采集失效
+    log(`inbound ok${tag ? `[${tag}]` : ''}: ${envelope.conversation.kind}:${envelope.conversation.id} msg=${envelope.message.id} `
+      + `window=${Array.isArray(envelope.window) ? `${envelope.window.length}条` : '无'} `
+      + `turn=${result.turnId ?? '-'} deduped=${Boolean(result.deduped)}`);
+  } else if (String(result?.error ?? '').includes('E_SCHEMA')) {
+    // 毒丸消息（契约拒绝，重投也不可能成功）：接受丢失，绝不无限重投。
+    log(`inbound 拒收（毒丸，跳过）: ${envelope.message.id} ${result?.error ?? 'unknown'}`);
+  } else {
+    log(`inbound 失败: ${envelope.message.id} ${result?.error ?? 'unknown'}`);
+  }
+  return result;
 }
 
 async function pollOnce() {
   const prevWatermark = watermark;
   const data = await driverMessages();
   const messages = Array.isArray(data.messages) ? data.messages : [];
-  let transientFailure = false;
   for (const msg of messages) {
     // 白名单过滤（面板可配，热生效）：名单外的会话视为已消费——正常推进水位，
     // 不上行、不重投。
     const kind = msg?.convKind === 'group' ? 'group' : 'private';
     if (!isConversationAllowed(kind, String(msg?.convId ?? ''))) continue;
-    const envelope = toInboundEnvelope(msg, { adapterId: cfg.adapterId });
-    ensureWakeConfig(envelope);
-    const result = await client.inbound(envelope);
-    if (result?.ok) {
-      log(`inbound ok: ${envelope.conversation.kind}:${envelope.conversation.id} msg=${envelope.message.id} `
-        + `turn=${result.turnId ?? '-'} deduped=${Boolean(result.deduped)}`);
-    } else if (String(result?.error ?? '').includes('E_SCHEMA')) {
-      // 毒丸消息（契约拒绝，重投也不可能成功）：接受水位推进，绝不无限重投。
-      log(`inbound 拒收（毒丸，跳过）: ${envelope.message.id} ${result?.error ?? 'unknown'}`);
+    if (BATCH_WINDOW_MS <= 0) {
+      // 批次窗口关闭（面板/env 可设 0）：逐条立即上行
+      deliverEnvelope(toInboundEnvelope(msg, { adapterId: cfg.adapterId }))
+        .catch((e) => log(`inbound 异常: ${e?.message ?? e}`));
+      continue;
+    }
+    const convKey = `${kind}:${String(msg?.convId ?? '')}`;
+    const buf = batchBuffers.get(convKey);
+    if (buf) {
+      buf.msgs.push(msg); // 窗口内并入，定时器不重置（qq 同款语义）
     } else {
-      // 网关拒绝/网络失败：回滚水位到上一轮 token——下轮重新拉取本批消息，
-      // 网关按 message.id 幂等（已成功的 deduped=true），瞬时故障不丢消息。
-      transientFailure = true;
-      log(`inbound 失败（将重投）: ${envelope.message.id} ${result?.error ?? 'unknown'}`);
+      const b = { msgs: [msg], timer: null };
+      b.timer = setTimeout(() => {
+        batchBuffers.delete(convKey);
+        deliverBatch(b.msgs).catch((e) => log(`批次上行异常: ${e?.message ?? e}`));
+      }, BATCH_WINDOW_MS);
+      b.timer.unref?.();
+      batchBuffers.set(convKey, b);
     }
   }
-  watermark = transientFailure ? prevWatermark : (data.watermark ?? watermark);
+  watermark = data.watermark ?? watermark;
   return messages.length;
 }
 

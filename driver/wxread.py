@@ -22,7 +22,17 @@ DEFAULT_SKIP_USERS = {"newsapp", "weixin", "floatbottle", "qmessage"}
 
 
 def _err(msg: str) -> None:
-    print(f"[wxread] {msg}", file=sys.stderr)
+    # 2026-11-28 落盘：Hidden 启动时 stderr 丢失，窗口采集/水位异常全部静默
+    # （排障实测教训）——追加写 state/driver.log，stderr 保留兜底。
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} [wxread] {msg}"
+    print(line, file=sys.stderr)
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "..", "state", "driver.log"),
+                  "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass  # 日志失败不影响主链
 
 
 class WxReader:
@@ -87,10 +97,15 @@ class WxReader:
 
     def _save_watermark(self) -> None:
         tmp = self._wm_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"v": 1, "users": self._watermark, "updatedAt": int(time.time())},
-                      f, ensure_ascii=False, indent=1)
-        os.replace(tmp, self._wm_path)
+        # 2026-11-28：持久化异常自捕获并落盘（此前由调用方 except 吞到丢失的
+        # stderr——实测 watermark 停更 6 小时无人知晓）
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"v": 1, "users": self._watermark, "updatedAt": int(time.time())},
+                          f, ensure_ascii=False, indent=1)
+            os.replace(tmp, self._wm_path)
+        except Exception as e:
+            _err(f"watermark 持久化失败（内存水位不受影响）: {type(e).__name__}: {e}")
 
     def watermark_token(self) -> str:
         return json.dumps({"v": 1, "users": self._watermark}, ensure_ascii=False,
@@ -160,25 +175,31 @@ class WxReader:
 
         取 sort_seq < upto_seq 的尾部 n 条（即触发消息之前的上下文，排除触发
         消息自身），经 _map_message 映射后裁剪为 gateway 契约形状
-        {senderName, text, ts}（ts 秒级；text 截 200 字）。任何异常返回空表——
-        窗口是增强信息，绝不阻塞上行链。"""
+        {senderName, text, ts}（ts 秒级；text 截 2000 字，对齐 qq 快照条目
+        text ≤2000）。总预算裁剪（qq wakeMaxChars=6000）由 bridge 侧统一做。
+        任何异常返回空表——窗口是增强信息，绝不阻塞上行链。"""
         if n <= 0:
             return []
         try:
-            # 水位 seq 是「已见最大 sort_seq」；取其前 n 条 = since_seq 用 upto_seq-n-1
-            msgs = db.get_new_messages(user, since_seq=max(0, upto_seq - n - 1),
-                                       limit=n + 2)
+            # 2026-11-28 根因修复：wx 的 sort_seq 是毫秒时间戳（相邻消息差可达数万），
+            # 原「upto_seq - n - 1 偏移」假设小整数连续 seq（qq msgId 模式），在 wx
+            # 下只往前够 n+1 毫秒——历史消息一条都够不着，永远采集 0 条。
+            # 改为取会话最新 n+2 条，按锚点过滤出触发消息之前的 n 条。
+            msgs = db.get_messages(user, limit=n + 2)
         except Exception as e:
             _err(f"窗口采集({user}) 异常：{e}")
             return []
         out = []
         for m in msgs:
+            if int(m.get("sort_seq") or 0) >= upto_seq:
+                continue  # 触发消息自身及其后的消息不进窗口
             msg = self._map_message(db, user, m)
             if msg is None or msg["id"] == exclude_id:
                 continue
-            out.append({"senderName": msg["senderName"], "text": msg["text"][:200],
+            out.append({"senderName": msg["senderName"], "text": msg["text"][:2000],
                         "ts": msg["ts"]})
-        return out[-n:]
+        # get_messages 返回最新在前 → 反转成时间正序，取尾部 n 条
+        return out[-n:][::-1]
 
     def poll_new(self, since: dict | None = None, limit_per_conv: int = 50,
                  max_sessions: int = 200, window_size: int = 0) -> tuple:
@@ -192,8 +213,17 @@ class WxReader:
         out = []
         try:
             sessions = db.get_sessions(limit=max_sessions)
+            self._sess_fail = 0
         except Exception as e:
-            _err(f"get_sessions 异常：{e}")
+            # 2026-11-28 自愈：连续失败（DB 锁被偷/凭证过期）达阈值即强制重建
+            # WeChatDB（db property 只在 None 时重建，句柄僵死不会自愈）
+            self._sess_fail = getattr(self, "_sess_fail", 0) + 1
+            _err(f"get_sessions 异常（连续第 {self._sess_fail} 次）: {type(e).__name__}: {e}")
+            if self._sess_fail >= 5:
+                with self._lock:
+                    _err("连续 5 次失败，强制重建 WeChatDB 连接")
+                    self._db = None
+                self._sess_fail = 0
             return [], self.watermark_token()
 
         new_wm = {k: int(v) for k, v in base.items()}
@@ -219,14 +249,25 @@ class WxReader:
                 msg = self._map_message(db, user, m)
                 if msg is None:
                     continue
+                # 回环过滤（2026-11-28）：机器人自己发送的消息（sender_id==2 为
+                # DB 自发送惯例；sender==bot 为 wxid 口径）不上行——否则自己
+                # 的回复被当新消息回来，产生无意义 turn 烧 token（实测事故）。
+                _bot = self.bot_username()
+                if m.get("sender_id") == 2 or (_bot and msg.get("senderId") == _bot):
+                    continue
                 if msg["convKind"] == "group" and self.require_at and not msg["atMe"]:
                     continue  # 群 @ 预过滤（4.3）
                 if window_size > 0:
                     # 统一窗口快照（私聊+群聊）：附触发消息之前的同会话上下文，
                     # raw.sortSeq 为该消息水位锚点（窗口 = 锚点前 n 条）
-                    msg["window"] = self._collect_window(
+                    win = self._collect_window(
                         db, user, int(msg.get("raw", {}).get("sortSeq") or 0),
                         window_size, msg["id"])
+                    msg["window"] = win
+                    # 运行时观测：窗口采集结果落盘（探针只能证明 _collect_window
+                    # 本身正常，定位 poll 链路断点必须看真实调用）
+                    _err(f"窗口采集: {user} msg={msg['id']} window_size={window_size} "
+                         f"采集 {len(win)} 条")
                 out.append(msg)
 
         out.sort(key=lambda x: (x["ts"], x["id"]))

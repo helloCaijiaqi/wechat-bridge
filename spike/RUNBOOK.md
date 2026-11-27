@@ -114,3 +114,24 @@ cd c:\wechat-bridge\spike
   未找到微信主窗口（消息上行/记忆不受影响）
 - 群发送回读校验暂未启用（wechatauto 群口径未实测）；驱动对群发送返回
   erifySkipped: "group" 标注，发送链不受阻
+
+## 11. wx↔qq 两桥功能核对表（2026-11-28 对齐后）
+
+| 功能 | qq 权威值/机制 | wx 实现 | 状态 |
+|---|---|---|---|
+| 窗口条数 | 唤醒快照 12 条（clamp [1,100]） | windowSize 默认 12，clamp [0,100] | ✅ 对齐 |
+| 单条截断 | 快照条目 2000 字 | windowMaxChars=2000（驱动+信封双层） | ✅ 对齐 |
+| 总预算 | wakeMaxChars=6000，老消息优先累加超停 | windowBudgetChars=6000 同款算法 | ✅ 对齐 |
+| 快照呈现 | HH:MM 本地钟（跨天 MM-DD）+ago 分档+now | gateway 注入同款格式（修复 UTC 偏差） | ✅ 对齐 |
+| 合并窗口 | batchWindowMs=8000，定时器不重置 | bridge 侧 8s 缓冲合并（qq scheduleWakeV2 同款） | ✅ 对齐 |
+| 合并生效面 | 会话级 confirmedBy 一票否决（qq 已修：面板保存全量补写） | bridge 侧缓冲天然全量生效 | ✅ |
+| 回环防护 | self_id 硬过滤 | senderId==bot_username 过滤 | ✅ 对齐 |
+| 事件去重 | 10min/5000 条 + gateway 幂等 | gateway message.id 幂等 + deduped 观测 | ✅ 等价 |
+| 发送限频 | 8/分、60/时、单条 500 字、burst 8 条 | 驱动 throttler + maxTextLength=500 | ✅ 对齐 |
+| 白名单 | allow/deny 两层（deny 优先）；allowAllWhenEmpty 默认 false | allowPrivate/Group+denyPrivate/Group；allowAllWhenEmpty 默认 true | ⚠️ 默认值差异（wx 单用户私用保守 true，README 标注） |
+| 死参数清理 | noActionLimit/maxWakeConfigReminders/contextWindow/recommendedHint 控件已删 | wx 面板参数均有消费 | ✅ |
+| 表情包 | sticker 2026-11-28 全量退役（认知走 memory-mcp） | 从未实现（无遗留） | ✅ |
+| qq 独有不做 | 语音库/proactive/wait 沉睡/管理命令 /reset /new /status | 架构不同，明确不做 | 📌 口径 |
+
+排障口径：window=无 → 看 driver.log「窗口采集」行（window_size 与采集条数）；
+消息不合并 → bridge.log 是否 batch(N条)，qq 侧看面板合并窗口是否已同步到会话。

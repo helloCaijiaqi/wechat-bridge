@@ -7,6 +7,7 @@
  *   - UTF-8 字节上限：信封体 MAX_ENVELOPE_BYTES 内留余量，text 超 20000 字节
  *     按字符边界截断并追加截断标记——绝不静默丢消息。
  */
+import { getAppConfig } from '../app-config.mjs';
 
 /** 零宽与不可见格式字符（CJK 兼容区除外） */
 const INVISIBLE_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g;
@@ -69,12 +70,26 @@ export function toInboundEnvelope(msg, { adapterId } = {}) {
   // 会话窗口快照（wx 统一窗口模式）：驱动采集的同会话最近 N 条上下文。
   // 字段形状与 gateway inboundSchema.window 契约逐字段对齐（strictObject）；
   // 旧驱动不给 window 时缺省，新旧任意组合不拒收。
+  // 参数对齐 qq（2026-11-28）：条数≤100（wakeMessageLimit 口径）、单条截
+  // windowMaxChars（qq 快照 2000）、总预算 windowBudgetChars（qq wakeMaxChars
+  // 6000）——从最旧往最新累加超预算即停（老消息优先，buildWakeSnapshotV2 同款）。
   if (Array.isArray(msg?.window) && msg.window.length > 0) {
-    envelope.window = msg.window.slice(0, 10).map((w) => ({
+    const cfg = getAppConfig();
+    const mapped = msg.window.slice(0, 100).map((w) => ({
       senderName: String(w?.senderName ?? '').slice(0, 64),
-      text: String(w?.text ?? '').slice(0, 200),
+      text: String(w?.text ?? '').slice(0, cfg.windowMaxChars),
       ts: Number(w?.ts ?? 0) || 0,
     }));
+    // 总预算裁剪：window 时间正序（旧→新），老消息优先保留
+    let used = 0;
+    let kept = 0;
+    for (const w of mapped) {
+      const cost = w.senderName.length + w.text.length + 20;
+      if (used + cost > cfg.windowBudgetChars) break;
+      used += cost;
+      kept += 1;
+    }
+    if (kept > 0) envelope.window = mapped.slice(0, kept);
   }
   return envelope;
 }

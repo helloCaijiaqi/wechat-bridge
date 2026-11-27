@@ -1,6 +1,7 @@
 // ── 运行态配置（控制面板可编辑，独立于 gateway.json 凭据）────────────────────
 // 持久化 config.json（原子写），内存对象热更新——面板保存后立即生效，无需重启。
 // 形状对齐 qq-bridge console 的 config 管理（atomicWriteJson + 内存 cfg 同步）。
+// 2026-11-28 参数对齐 qq 权威值（socialV2 唤醒快照三参数 + send.maxMessageChars）。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,27 +13,48 @@ const CONFIG_PATH = process.env.WX_APP_CONFIG_PATH
   : path.join(ROOT, 'config.json');
 
 export const APP_CONFIG_DEFAULTS = {
-  // 窗口快照条数（每条上行消息附带的同会话上下文条数，0 = 关闭；驱动侧封顶 10）
-  windowSize: 10,
-  // 白名单：空表 + allowAllWhenEmpty=true = 全放行（现状语义）；非空 = 仅名单内
+  // 窗口快照条数：对齐 qq wakeMessageLimit=12（每条上行附带的同会话上下文条数，
+  // 0 = 关闭；clamp [0,100] 同 qq [1,100] 上限口径）
+  windowSize: 12,
+  // 窗口单条截断字数：对齐 qq 快照条目 text ≤2000（compactModelMessage）
+  windowMaxChars: 2000,
+  // 窗口总预算（字符）：对齐 qq wakeMaxChars=6000——从最旧往最新累加，超预算即停
+  //（老消息优先，qq buildWakeSnapshotV2 同款算法）；clamp [500,20000] 同 qq
+  windowBudgetChars: 6000,
+  // 白名单：空表 + allowAllWhenEmpty=true = 全放行；非空 = 仅名单内。
+  // 差异标注：qq 默认 false（fail-closed 全拒），wx 单用户私用场景保守取 true。
   allowPrivate: [],
   allowGroup: [],
+  denyPrivate: [],
+  denyGroup: [],
   allowAllWhenEmpty: true,
-  // 发送限制：单条文本最大字数（超长截断；0 = 不限）
-  maxTextLength: 4000,
+  // 发送限制：单条文本最大字数（超长截断；0 = 不限）。对齐 qq maxMessageChars=500
+  maxTextLength: 500,
 };
 
 let current = null;
 const listeners = new Set();
 
+/** id 列表归一化（qq normalizeIdList 同款：字符串化、去空）。 */
+function idList(raw) {
+  return Array.isArray(raw) ? raw.map((s) => String(s).trim()).filter(Boolean) : [];
+}
+
 function normalize(raw) {
   const cfg = { ...APP_CONFIG_DEFAULTS };
   if (raw && typeof raw === 'object') {
-    cfg.windowSize = Math.max(0, Math.min(Number(raw.windowSize) || 0, 10));
-    cfg.allowPrivate = Array.isArray(raw.allowPrivate)
-      ? raw.allowPrivate.map((s) => String(s).trim()).filter(Boolean) : [];
-    cfg.allowGroup = Array.isArray(raw.allowGroup)
-      ? raw.allowGroup.map((s) => String(s).trim()).filter(Boolean) : [];
+    const ws = Math.round(Number(raw.windowSize));
+    cfg.windowSize = Number.isFinite(ws) ? Math.max(0, Math.min(ws, 100)) : 0;
+    const wmc = Math.round(Number(raw.windowMaxChars));
+    cfg.windowMaxChars = Number.isFinite(wmc)
+      ? Math.max(100, Math.min(wmc, 8000)) : APP_CONFIG_DEFAULTS.windowMaxChars;
+    const wbc = Math.round(Number(raw.windowBudgetChars));
+    cfg.windowBudgetChars = Number.isFinite(wbc)
+      ? Math.max(500, Math.min(wbc, 20000)) : APP_CONFIG_DEFAULTS.windowBudgetChars;
+    cfg.allowPrivate = idList(raw.allowPrivate);
+    cfg.allowGroup = idList(raw.allowGroup);
+    cfg.denyPrivate = idList(raw.denyPrivate);
+    cfg.denyGroup = idList(raw.denyGroup);
     cfg.allowAllWhenEmpty = raw.allowAllWhenEmpty !== false;
     cfg.maxTextLength = Math.max(0, Number(raw.maxTextLength) || 0);
   }
@@ -74,10 +96,16 @@ export function onAppConfigChange(fn) {
   return () => listeners.delete(fn);
 }
 
-/** 白名单判定：kind='private'|'group'。空名单按 allowAllWhenEmpty 语义。 */
+/**
+ * 白名单判定：kind='private'|'group'。对齐 qq allowed()：先 deny 后 allow；
+ * deny 命中直接拒绝；空 allow 名单按 allowAllWhenEmpty 语义。
+ */
 export function isConversationAllowed(kind, convId) {
   const cfg = getAppConfig();
-  const list = kind === 'group' ? cfg.allowGroup : cfg.allowPrivate;
-  if (list.length === 0) return cfg.allowAllWhenEmpty === true;
-  return list.includes(String(convId));
+  const id = String(convId);
+  const deny = kind === 'group' ? cfg.denyGroup : cfg.denyPrivate;
+  if (deny.includes(id)) return false;
+  const allow = kind === 'group' ? cfg.allowGroup : cfg.allowPrivate;
+  if (allow.length === 0) return cfg.allowAllWhenEmpty === true;
+  return allow.includes(id);
 }

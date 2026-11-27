@@ -10,3 +10,7 @@
 2026-11-27 14:14:54 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
 2026-11-27 14:15:56 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
 2026-11-27 14:15:57 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 02:03:09 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 02:03:09 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 02:03:09 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 02:03:09 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）

@@ -80,9 +80,17 @@ button:disabled { opacity: .5; cursor: wait; }
     <h2>窗口参数</h2>
     <div class="row">
       <label for="windowSize">窗口快照条数</label>
-      <input type="number" id="windowSize" min="0" max="10" step="1">
+      <input type="number" id="windowSize" min="0" max="100" step="1">
     </div>
-    <p class="hint">每条上行消息附带同会话最近 N 条上下文（0 = 关闭）。私聊让模型看到对方连发了什么；群聊让模型看到群里在聊什么话题。单条截断 200 字，驱动侧封顶 10。</p>
+    <div class="row">
+      <label for="windowMaxChars">单条截断字数</label>
+      <input type="number" id="windowMaxChars" min="100" max="8000" step="100">
+    </div>
+    <div class="row">
+      <label for="windowBudgetChars">窗口总预算（字符）</label>
+      <input type="number" id="windowBudgetChars" min="500" max="20000" step="500">
+    </div>
+    <p class="hint">每条上行消息附带同会话最近 N 条上下文（0 = 关闭）。参数对齐 qq：条数默认 12（上限 100）、单条截断默认 2000 字、总预算默认 6000 字符（从最旧往最新累加，超预算自动丢弃更旧的）。</p>
   </div>
 
   <div class="card">
@@ -95,10 +103,18 @@ button:disabled { opacity: .5; cursor: wait; }
       <label for="allowGroup">群白名单</label>
       <textarea id="allowGroup" placeholder="每行一个群 id（roomid@chatroom）"></textarea>
     </div>
+    <div class="row" style="align-items:flex-start">
+      <label for="denyPrivate">私聊黑名单</label>
+      <textarea id="denyPrivate" placeholder="每行一个 wxid&#10;命中即拦截（优先于白名单）"></textarea>
+    </div>
+    <div class="row" style="align-items:flex-start">
+      <label for="denyGroup">群黑名单</label>
+      <textarea id="denyGroup" placeholder="每行一个群 id&#10;命中即拦截（优先于白名单）"></textarea>
+    </div>
     <div class="row">
       <label for="allowAllWhenEmpty">空名单放行</label>
       <input type="checkbox" id="allowAllWhenEmpty" style="width:16px;height:16px">
-      <span class="hint">勾选 = 名单为空时全部放行（当前线上语义）；取消 = 名单为空则该类会话全部拦截</span>
+      <span class="hint">勾选 = 名单为空时全部放行（当前线上语义）；取消 = 名单为空则该类会话全部拦截。黑名单命中始终拦截。</span>
     </div>
   </div>
 
@@ -106,8 +122,8 @@ button:disabled { opacity: .5; cursor: wait; }
     <h2>发送限制</h2>
     <div class="row">
       <label for="maxTextLength">单条最大字数</label>
-      <input type="number" id="maxTextLength" min="0" step="100">
-      <span class="hint">0 = 不限；超长自动截断（端到端节流由驱动层负责）</span>
+      <input type="number" id="maxTextLength" min="0" step="50">
+      <span class="hint">0 = 不限；超长自动截断（默认 500，对齐 qq maxMessageChars；端到端节流由驱动层负责）</span>
     </div>
   </div>
 
@@ -154,8 +170,12 @@ function showLogin() {
 
 function fillForm(cfg) {
   $('windowSize').value = cfg.windowSize;
+  $('windowMaxChars').value = cfg.windowMaxChars;
+  $('windowBudgetChars').value = cfg.windowBudgetChars;
   $('allowPrivate').value = (cfg.allowPrivate ?? []).join('\n');
   $('allowGroup').value = (cfg.allowGroup ?? []).join('\n');
+  $('denyPrivate').value = (cfg.denyPrivate ?? []).join('\n');
+  $('denyGroup').value = (cfg.denyGroup ?? []).join('\n');
   $('allowAllWhenEmpty').checked = cfg.allowAllWhenEmpty !== false;
   $('maxTextLength').value = cfg.maxTextLength;
 }
@@ -193,9 +213,13 @@ async function saveAll() {
     const j = await api('/api/config', {
       method: 'POST',
       body: JSON.stringify({
-        windowSize: Math.max(0, Math.min(Number($('windowSize').value) || 0, 10)),
+        windowSize: Math.max(0, Math.min(Number($('windowSize').value) || 0, 100)),
+        windowMaxChars: Math.max(100, Math.min(Number($('windowMaxChars').value) || 2000, 8000)),
+        windowBudgetChars: Math.max(500, Math.min(Number($('windowBudgetChars').value) || 6000, 20000)),
         allowPrivate: $('allowPrivate').value.split('\n').map((s) => s.trim()).filter(Boolean),
         allowGroup: $('allowGroup').value.split('\n').map((s) => s.trim()).filter(Boolean),
+        denyPrivate: $('denyPrivate').value.split('\n').map((s) => s.trim()).filter(Boolean),
+        denyGroup: $('denyGroup').value.split('\n').map((s) => s.trim()).filter(Boolean),
         allowAllWhenEmpty: $('allowAllWhenEmpty').checked,
         maxTextLength: Math.max(0, Number($('maxTextLength').value) || 0),
       }),

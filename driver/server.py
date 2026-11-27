@@ -86,7 +86,7 @@ class Driver:
     def messages(self, since_param, limit: int, window_size: int = 0) -> dict:
         since = self.reader.parse_since(since_param)
         msgs, token = self.reader.poll_new(since=since, limit_per_conv=min(limit, 200),
-                                           window_size=max(0, min(int(window_size), 10)))
+                                           window_size=max(0, min(int(window_size), 100)))
         return {"messages": msgs[:limit], "watermark": token}
 
     def send(self, body: dict) -> tuple:
@@ -126,19 +126,53 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlparse(self.path)
-        if u.path == "/health":
-            self._json(200, self.driver.health())
-            return
-        if u.path == "/messages":
-            q = parse_qs(u.query)
-            limit = min(int((q.get("limit") or ["200"])[0] or 200), 200)
-            # 窗口快照条数（wx 统一窗口模式）：bridge 每轮 poll 传入（面板可热调），
-            # 0 = 关闭窗口采集（兼容旧 bridge）。驱动侧封顶 10。
-            window_size = int((q.get("windowSize") or ["0"])[0] or 0)
-            self._json(200, self.driver.messages((q.get("since") or [None])[0], limit,
-                                                 window_size=window_size))
-            return
-        self._json(404, {"ok": False, "reason": "not_found"})
+        try:
+            if u.path == "/health":
+                self._json(200, self.driver.health())
+                return
+            if u.path == "/debug/window":
+                # 2026-11-28 只读窗口探针：直查运行中驱动的窗口采集行为
+                # （排障时独立进程实测无法代表运行进程状态）。不推进水位。
+                q = parse_qs(u.query)
+                user = str((q.get("user") or [""])[0])
+                n = min(int((q.get("n") or ["5"])[0] or 5), 10)
+                if not user:
+                    self._json(400, {"ok": False, "reason": "missing ?user=wxid"})
+                    return
+                db = self.driver.reader.db
+                if db is None:
+                    self._json(200, {"ok": False, "dbError": self.driver.reader.db_error})
+                    return
+                msgs = db.get_new_messages(user, since_seq=0, limit=n + 1)
+                anchor = int(msgs[-1].get("sort_seq") or 0) if msgs else 0
+                window = self.driver.reader._collect_window(db, user, anchor, n, "probe")
+                self._json(200, {"ok": True, "user": user, "anchor": anchor,
+                                 "windowCount": len(window), "window": window})
+                return
+            if u.path == "/messages":
+                q = parse_qs(u.query)
+                limit = min(int((q.get("limit") or ["200"])[0] or 200), 200)
+                # 窗口快照条数（wx 统一窗口模式）：bridge 每轮 poll 传入（面板可热调），
+                # 0 = 关闭窗口采集（兼容旧 bridge）。驱动侧封顶 10。
+                window_size = int((q.get("windowSize") or ["0"])[0] or 0)
+                result = self.driver.messages((q.get("since") or [None])[0], limit,
+                                              window_size=window_size)
+                # 运行时观测（有消息才打，防 poll 刷屏）：定位窗口断点
+                if result.get("messages"):
+                    from wxread import _err
+                    _err(f"/messages 返回 {len(result['messages'])} 条 (windowSize={window_size})")
+                self._json(200, result)
+                return
+            self._json(404, {"ok": False, "reason": "not_found"})
+        except Exception as e:
+            # 2026-11-28 兜底：handler 异常此前直接炸掉连接（stderr 丢失时连
+            # traceback 都看不见），返回 500 + 原因并落盘日志。
+            from wxread import _err
+            _err(f"GET {u.path} handler 异常: {type(e).__name__}: {e}")
+            try:
+                self._json(500, {"ok": False, "reason": f"{type(e).__name__}: {e}"})
+            except Exception:
+                pass
 
     def do_POST(self):
         if urlparse(self.path).path != "/send":
@@ -150,7 +184,13 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._json(400, {"ok": False, "reason": f"bad_json: {type(e).__name__}"})
             return
-        payload, code = self.driver.send(body)
+        try:
+            payload, code = self.driver.send(body)
+        except Exception as e:
+            # 2026-11-28 兜底：与 do_GET 同口径（异常落盘 + 500）
+            from wxread import _err
+            _err(f"POST /send handler 异常: {type(e).__name__}: {e}")
+            payload, code = {"ok": False, "reason": f"{type(e).__name__}: {e}"}, 500
         self._json(code, payload)
 
 
