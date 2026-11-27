@@ -135,3 +135,19 @@ cd c:\wechat-bridge\spike
 
 排障口径：window=无 → 看 driver.log「窗口采集」行（window_size 与采集条数）；
 消息不合并 → bridge.log 是否 batch(N条)，qq 侧看面板合并窗口是否已同步到会话。
+
+## 12. wx↔qq 复刻完整度收尾（2026-11-28 第二轮）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 窗口契约上限 | ✅ 修复 P0 | gateway contracts window 上限 200字/10条 → 8000字/100条（与桥 clamp 对齐）；旧上限会把 12条×2000字 上行整条 E_SCHEMA 拒收且桥按毒丸丢消息 |
+| allowAllWhenEmpty | ✅ 对齐 qq | 默认 false（fail-closed）：空名单全拒，面板勾选才放行 |
+| 读取工具 | ✅ 新增 | chat_wx_get_recent / chat_wx_get_unread（驱动 /recent /unread 只读端点 → 桥清单+handlers → gateway passthrough 五动作装配） |
+| owner 管理命令 | ✅ 新增 | ownerWxid 配置；/reset（清网关镜像+丢在途批次+重声明唤醒）/status（驱动/网关/窗口/白名单/批次摘要）/help；命令通道独立于白名单，不上行，水位照常推进 |
+| 控制台会话管理 | ✅ 新增 | /api/sessions（网关镜像列表）/api/wake（合成 kind=event 立即唤醒）/api/reset；面板会话表格（未读/唤醒模式/预写状态 + 唤醒/预写/重置按钮） |
+| bootstrap 初始提示词 | ✅ 新增 | mailbox per-session 预写（≤2000 字），网关首轮 turn 注入一次，prompt 送达才落标记；reset 保留预写（qq initial-prompts 同语义） |
+| GATEWAY_STATE | ✅ 开启 | gateway 进程 env GATEWAY_STATE=on 重启（此前一直 off，qq 桥镜像上报被降噪吞掉；wx 管理面依赖 mailbox 必须开） |
+| driver 环境重建 | ✅ | 原 Python 3.14 临时 venv 已不在；Python310 + wechatauto-replica==1.3.0.1 重建，/health 新增 botWxid 字段 |
+| 仍不做（平台/架构限制） | 📌 | AI 自管唤醒体系（wait/set_wake/proactive/mark_read/social_state）、真引用/@/poke/语音库、图片发送（UIA 剪贴板方案待验证） |
+
+实测待办：微信 PC 客户端开窗（当前 uiaReady=false）后发消息验证——窗口注入（12条×2000字不再被拒）、/status 命令、面板会话表格出现记录、get_recent 工具调用。

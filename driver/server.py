@@ -74,10 +74,15 @@ class Driver:
     def health(self) -> dict:
         wx_login = self.reader.login_ok()
         wins = _enum_wechat_windows()
+        try:
+            bot_wxid = self.reader.bot_username() or ""
+        except Exception:
+            bot_wxid = ""
         return {
             "ok": True,
             "wxLogin": wx_login,
             "uiaReady": wx_login and wins > 0,
+            "botWxid": bot_wxid,
             "watermark": self.reader.watermark_summary(),
             "sendPending": self.throttler.pending(),
             "uptimeS": int(time.time()) - self.started_at,
@@ -148,6 +153,37 @@ class Handler(BaseHTTPRequestHandler):
                 window = self.driver.reader._collect_window(db, user, anchor, n, "probe")
                 self._json(200, {"ok": True, "user": user, "anchor": anchor,
                                  "windowCount": len(window), "window": window})
+                return
+            if u.path in ("/recent", "/unread"):
+                # 2026-11-28 AI 读取工具的数据端点（chat_wx_get_recent / chat_wx_get_unread
+                # 的桥→驱动数据源，语义对齐 qq chat_qq_get_recent / get_unread）：
+                #   /recent  ?user=wxid&limit≤100  会话最近消息（时间正序，含自己发言）
+                #   /unread  ?user=wxid&limit≤100  水位之后的增量（驱动 per-user watermark
+                #                                    即「已消费」游标，与 poll 共享）
+                # 只读，不推进水位。回环无鉴权（文件头决策不变）。
+                q = parse_qs(u.query)
+                user = str((q.get("user") or [""])[0])
+                limit = min(int((q.get("limit") or ["20"])[0] or 20), 100)
+                if not user:
+                    self._json(400, {"ok": False, "reason": "missing ?user=wxid"})
+                    return
+                db = self.driver.reader.db
+                if db is None:
+                    self._json(200, {"ok": False, "error": {"code": "E_PLATFORM",
+                                                            "message": self.driver.reader.db_error or "db unavailable"}})
+                    return
+                if u.path == "/recent":
+                    raw = db.get_messages(user, limit=limit)
+                else:
+                    since_seq = int(self.driver.reader._watermark.get(user) or 0)
+                    raw = db.get_new_messages(user, since_seq=since_seq, limit=limit)
+                mapped = [m for m in (self.driver.reader._map_message(db, user, x)
+                                      for x in (raw or [])) if m]
+                mapped.sort(key=lambda m: int((m.get("raw") or {}).get("sortSeq") or 0))
+                payload = {"ok": True, "user": user, "count": len(mapped), "messages": mapped}
+                if u.path == "/unread":
+                    payload["sinceSeq"] = int(self.driver.reader._watermark.get(user) or 0)
+                self._json(200, payload)
                 return
             if u.path == "/messages":
                 q = parse_qs(u.query)

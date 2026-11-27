@@ -3,6 +3,7 @@
 // 的 test-gateway-ws.mjs 钉住——wechat-bridge 不重复测移植体，只测平台差异。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { createHmac, createHash } from 'node:crypto';
 
 // 运行态配置路径指向临时文件（app-config 在 import 时固化路径，须先于动态 import 设置）
@@ -151,14 +152,15 @@ await test('批次文本合并：群聊或多人时带 [senderName] 前缀', () 
 });
 
 // ── 清单 ─────────────────────────────────────────────────────────────────────
-await test('wx manifest：结构合法、platform=wx、P4 最小集三动作', () => {
+await test('wx manifest：结构合法、platform=wx、发送三动作+读取两动作', () => {
   const { manifest, error } = loadActionsManifest({ logger: () => {} });
   assert.ok(manifest, `清单可加载: ${error}`);
   const verdict = validateActionsManifest(manifest);
   assert.deepEqual(verdict.errors, [], `清单校验错误: ${verdict.errors?.join('; ')}`);
   assert.equal(manifest.platform, 'wx');
   const types = manifest.actions.map((a) => a.type).sort();
-  assert.deepEqual(types, ['reply', 'send_message', 'send_text']);
+  // 2026-11-28 读取工具对齐 qq：get_recent / get_unread（kind=read，透传驱动查询）
+  assert.deepEqual(types, ['get_recent', 'get_unread', 'reply', 'send_message', 'send_text']);
 });
 
 // ── 动作分发（验签/幂等/执行） ────────────────────────────────────────────────
@@ -242,6 +244,42 @@ await test('动作分发：send_message 走 wx handlers（驱动管道）', asyn
   assert.equal(result.ok, false, '驱动不可达应失败');
   assert.match(result.error.code, /^E_/);
   assert.ok(driverCalls.length === 0);
+});
+
+await test('读取工具：get_recent/get_unread handler 走驱动查询（假驱动 server）', async () => {
+  // 假驱动：/recent /unread 返回契约形状（wxread _map_message 产物字段）
+  const fixture = {
+    recent: { ok: true, user: 'wxid_x', count: 2, messages: [
+      { id: 's:1', ts: 100, convKind: 'private', convId: 'wxid_x', senderId: 'wxid_x', senderName: '甲', text: '早', raw: { type: '文本', sortSeq: 100 } },
+      { id: 's:2', ts: 200, convKind: 'private', convId: 'wxid_x', senderId: 'bot', senderName: 'bot', text: '早呀', raw: { type: '文本', sortSeq: 200 } },
+    ] },
+    unread: { ok: true, user: 'wxid_x', sinceSeq: 200, count: 1, messages: [
+      { id: 's:3', ts: 300, convKind: 'private', convId: 'wxid_x', senderId: 'wxid_x', senderName: '甲', text: '在吗', raw: { type: '文本', sortSeq: 300 } },
+    ] },
+  };
+  const server = http.createServer((req, res) => {
+    const body = JSON.stringify(req.url.startsWith('/recent') ? fixture.recent : fixture.unread);
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+    res.end(body);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const wx = createWxActionHandlers({ driverUrl: `http://127.0.0.1:${port}`, logger: () => {} });
+  try {
+    const recent = await wx.handlers.get_recent({ conversationId: 'wxid_x', payload: { limit: 20 } });
+    assert.equal(recent.ok, true);
+    assert.equal(recent.detail.count, 2);
+    assert.equal(recent.detail.messages[0].text, '早');
+    const unread = await wx.handlers.get_unread({ conversationId: 'wxid_x', payload: {} });
+    assert.equal(unread.ok, true);
+    assert.equal(unread.detail.sinceSeq, 200);
+    assert.equal(unread.detail.messages.length, 1);
+    // enabledOf：清单 wired+handler 存在 → 可用
+    assert.equal(wx.enabledOf({ type: 'get_recent', wired: true }), true);
+    assert.equal(wx.enabledOf({ type: 'get_unread', wired: true }), true);
+  } finally {
+    server.close();
+  }
 });
 
 await test('未声明动作 → E_UNSUPPORTED（清单外拒绝）', async () => {

@@ -38,13 +38,32 @@ export function createWxActionHandlers({
     return { ok: true, detail: body };
   }
 
+  /** 驱动只读查询（AI 读取工具的数据源，语义对齐 qq get_recent/get_unread）：
+   *  GET /recent|/unread?user=<convId>&limit=N → {ok, messages:[...]}。
+   *  只读不推进水位；驱动不可达返回 E_PLATFORM。 */
+  async function driverQuery(pathname, { conversationId, limit }) {
+    const n = Math.min(Math.max(1, Math.round(Number(limit) || (pathname === '/unread' ? 50 : 20))), 100);
+    const res = await http.get(`${pathname}?user=${encodeURIComponent(String(conversationId))}&limit=${n}`, { timeoutMs: 8000 });
+    if (!res.ok) {
+      const reason = res.body?.error?.message || res.error || `HTTP ${res.status}`;
+      return { ok: false, error: { code: 'E_PLATFORM', message: String(reason) } };
+    }
+    const body = res.body ?? {};
+    if (body.ok === false) {
+      return { ok: false, error: { code: 'E_PLATFORM', message: String(body.error?.message || body.reason || 'query failed') } };
+    }
+    return { ok: true, detail: { count: body.count ?? 0, messages: body.messages ?? [], ...(pathname === '/unread' ? { sinceSeq: body.sinceSeq } : {}) } };
+  }
+
   /** gateway-actions 清单模式的 handlers 注册表（send_text/reply 走内置+sendText 回调，
-   *  send_message 在这里给同管道实现——三动作一线）。 */
+   *  send_message 在这里给同管道实现；get_recent/get_unread 走驱动只读查询）。 */
   const handlers = {
     send_message: async ({ conversationId, kind, payload }) => {
       const text = typeof payload.text === 'string' ? payload.text : '';
       return driverSend({ conversationId, kind, text });
     },
+    get_recent: async ({ conversationId, payload }) => driverQuery('/recent', { conversationId, limit: payload?.limit }),
+    get_unread: async ({ conversationId, payload }) => driverQuery('/unread', { conversationId, limit: payload?.limit }),
   };
 
   /** 内置 send_text/reply 的 sendText 回调（gateway-actions options.sendText）。 */

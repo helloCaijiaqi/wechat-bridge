@@ -45,9 +45,50 @@ function parseCookies(header) {
 export function startConsoleServer({
   port = 3200,
   driverHealthUrl = 'http://127.0.0.1:8377/health',
+  gatewayClient = null, // 会话列表/立即唤醒/初始提示词经网关代理（测试传 null 降级）
+  adapterId = '',
   logger = () => {},
 } = {}) {
   const token = readOrCreateToken({ logger });
+
+  /** 立即唤醒：构造 kind=event 合成事件信封直发网关（gateway 据此合成一轮 turn，
+   *  语义对齐 qq 控制台「立即唤醒」reason=admin）。sessionKey 格式
+   *  wx:<adapterId>:<kind>:<id>（ensureWakeConfig 同款）。 */
+  async function manualWake(sessionKey) {
+    if (!gatewayClient) return { ok: false, reason: 'gateway client unavailable' };
+    const m = /^wx:[^:]+:(private|group):(.+)$/.exec(String(sessionKey ?? ''));
+    if (!m) return { ok: false, reason: `bad sessionKey: ${sessionKey}（期望 wx:<adapterId>:<kind>:<id>）` };
+    const [, kind, id] = m;
+    const nowMs = Date.now();
+    const envelope = {
+      v: 1,
+      platform: 'wx',
+      adapterId,
+      traceId: `wake-${nowMs}-${Math.random().toString(36).slice(2, 8)}`,
+      receivedAt: nowMs,
+      kind: 'event',
+      wake: { kind: 'user', status: 'arrived' },
+      conversation: { kind, id },
+      message: {
+        id: `console-wake-${nowMs}`,
+        sender: { id: '0', name: 'console', roles: ['bot'] },
+        text: '(console: manual wake)',
+      },
+    };
+    return gatewayClient.inbound(envelope);
+  }
+
+  /** 读取 JSON 请求体（POST /api/wake、/api/initial-prompt 用）。 */
+  function readBody(req) {
+    return new Promise((resolve, reject) => {
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        try { resolve(JSON.parse(raw || '{}')); } catch (e) { reject(e); }
+      });
+      req.on('error', reject);
+    });
+  }
 
   async function handleApi(req, res, pathname) {
     const json = (code, payload) => {
@@ -94,6 +135,50 @@ export function startConsoleServer({
         if (r.ok) driver = await r.json();
       } catch { /* 驱动离线保持默认 */ }
       return json(200, { ok: true, driver, config: getAppConfig(), at: Date.now() });
+    }
+    if (req.method === 'GET' && pathname === '/api/sessions') {
+      // 网关侧权威会话列表（server.mjs 边界注释：控制台没有网关密钥，只能经
+      // bridge 的 /api/* 代理进来——qq /api/socialV2/states 同款模式）。
+      if (!gatewayClient) return json(200, { ok: false, reason: 'gateway client unavailable' });
+      const r = await gatewayClient.stateList();
+      const body = r?.body ?? r; // http-client 返回 {ok,status,body} 包装
+      return json(200, {
+        ok: Boolean(body?.ok),
+        sessions: Array.isArray(body?.sessions) ? body.sessions : [],
+        error: body?.error?.message ?? r?.error ?? null,
+      });
+    }
+    if (req.method === 'POST' && pathname === '/api/wake') {
+      const body = await readBody(req);
+      const r = await manualWake(body.sessionKey);
+      logger(`console 立即唤醒: ${body.sessionKey} -> ${r?.ok ? `turn=${r.turnId ?? '-'}` : r?.error ?? r?.reason ?? 'unknown'}`);
+      return json(200, { ok: Boolean(r?.ok), turnId: r?.turnId ?? null, error: r?.error ?? r?.reason ?? null });
+    }
+    if (req.method === 'POST' && pathname === '/api/initial-prompt') {
+      const body = await readBody(req);
+      if (!gatewayClient) return json(200, { ok: false, reason: 'gateway client unavailable' });
+      if (!body.sessionKey) return json(400, { ok: false, reason: 'sessionKey required' });
+      const text = String(body.initialPrompt ?? '');
+      if (text.length > 2000) return json(400, { ok: false, reason: 'initialPrompt 超过 2000 字' });
+      const r = await gatewayClient.stateUpdate({
+        action: 'set_initial_prompt',
+        sessionKey: String(body.sessionKey),
+        initialPrompt: text,
+        source: 'console',
+      });
+      const payload = r?.body ?? r; // http-client {ok,status,body} 包装
+      return json(200, { ok: Boolean(payload?.ok), error: payload?.error?.message ?? r?.error ?? null });
+    }
+    if (req.method === 'POST' && pathname === '/api/reset') {
+      // 控制台重置单会话（owner 微信发 /reset 的等价物）：清网关镜像；桥侧
+      // WAKE_DECLARED/批次缓冲由桥订阅 config 变化之外——这里直接连带清理。
+      const body = await readBody(req);
+      if (!gatewayClient) return json(200, { ok: false, reason: 'gateway client unavailable' });
+      if (!body.sessionKey) return json(400, { ok: false, reason: 'sessionKey required' });
+      const r = await gatewayClient.stateUpdate({ action: 'reset', sessionKey: String(body.sessionKey), source: 'console' });
+      const payload = r?.body ?? r;
+      logger(`console 重置会话: ${body.sessionKey} -> ${payload?.ok ? 'ok' : payload?.error?.message ?? r?.error ?? 'unknown'}`);
+      return json(200, { ok: Boolean(payload?.ok), error: payload?.error?.message ?? r?.error ?? null });
     }
     return json(404, { ok: false, reason: 'not_found' });
   }

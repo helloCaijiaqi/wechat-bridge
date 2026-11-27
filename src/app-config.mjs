@@ -22,14 +22,20 @@ export const APP_CONFIG_DEFAULTS = {
   //（老消息优先，qq buildWakeSnapshotV2 同款算法）；clamp [500,20000] 同 qq
   windowBudgetChars: 6000,
   // 白名单：空表 + allowAllWhenEmpty=true = 全放行；非空 = 仅名单内。
-  // 差异标注：qq 默认 false（fail-closed 全拒），wx 单用户私用场景保守取 true。
+  // 默认 false（2026-11-28 对齐 qq）：空名单 = 全拒（fail-closed），需显式加白。
   allowPrivate: [],
   allowGroup: [],
   denyPrivate: [],
   denyGroup: [],
-  allowAllWhenEmpty: true,
+  allowAllWhenEmpty: false,
   // 发送限制：单条文本最大字数（超长截断；0 = 不限）。对齐 qq maxMessageChars=500
   maxTextLength: 500,
+  // 管理员 wxid（owner）：/reset /status 等桥接管理命令仅对该 wxid 的私聊生效
+  //（qq ownerQQ 同语义：桥接硬执行，不经过模型）。空 = 命令通道关闭。
+  ownerWxid: '',
+  // 暂停上行（qq socialV2.paused 同语义）：暂停后 pollOnce 直接跳过——驱动侧
+  // 水位不推进，消息保留在 DB，恢复后一并上行。下行动作与控制台不受影响。
+  paused: false,
 };
 
 let current = null;
@@ -55,8 +61,10 @@ function normalize(raw) {
     cfg.allowGroup = idList(raw.allowGroup);
     cfg.denyPrivate = idList(raw.denyPrivate);
     cfg.denyGroup = idList(raw.denyGroup);
-    cfg.allowAllWhenEmpty = raw.allowAllWhenEmpty !== false;
+    cfg.allowAllWhenEmpty = raw.allowAllWhenEmpty === true;
     cfg.maxTextLength = Math.max(0, Number(raw.maxTextLength) || 0);
+    cfg.ownerWxid = String(raw.ownerWxid ?? '').trim();
+    cfg.paused = raw.paused === true;
   }
   return cfg;
 }

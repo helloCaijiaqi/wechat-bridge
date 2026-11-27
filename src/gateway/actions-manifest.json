@@ -4,7 +4,7 @@
   "adapter": "wechat-bridge",
   "notes": [
     "能力唯一事实源：/v1/actions 通用分发按本清单做 payload 校验与 handler 路由；GET /v1/actions/manifest 暴露本文件（网关按它生成 chat_wx_* 工具目录，P4 孤儿检测 1:1 对照）。",
-    "wired:true 表示适配器内已有 handler。P4 最小集 = send_text / reply / send_message（计划书 §5 P4）；send_media/send_file 留待驱动图片/文件通道验证后按同范式追加。",
+    "wired:true 表示适配器内已有 handler。发送三动作 + 读取两动作（get_recent/get_unread，2026-11-28 对齐 qq 读取工具）；send_media/send_file 留待驱动图片/文件通道验证后按同范式追加。",
     "动作类型 send_text/reply/send_message 已在网关 ACTIONS 白名单（contracts.mjs），无需网关扩名单。",
     "发送端节流由驱动层保证（>=10s/条 错峰，wxsend.SendThrottler）；本清单不声明频控字段。",
     "target/kind 语义：kind=private|group；conversationId=wxid 或 roomid@chatroom；reply 的引用语义由文本组织（微信 UIA 通道不支持真引用），messageId 仅语义标注。"
@@ -47,6 +47,30 @@
         "required": ["text"],
         "properties": {
           "text": { "type": "string", "minLength": 1, "maxLength": 4000 }
+        }
+      }
+    },
+    {
+      "type": "get_recent",
+      "summary": "读取当前会话最近消息（时间正序，含他人与自己的发言；limit≤100）",
+      "kind": "read",
+      "wired": true,
+      "payloadSchema": {
+        "type": "object",
+        "properties": {
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+        }
+      }
+    },
+    {
+      "type": "get_unread",
+      "summary": "读取当前会话未读消息（消费水位之后的增量；limit≤100）",
+      "kind": "read",
+      "wired": true,
+      "payloadSchema": {
+        "type": "object",
+        "properties": {
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 }
         }
       }
     }

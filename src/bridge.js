@@ -138,7 +138,12 @@ actionsServer.listen(ACTIONS_PORT, '127.0.0.1', () => log(`actions server on 127
 
 // ── 控制台（qq 同款形态：面板可配窗口/白名单/发送限制，热生效）────────────────
 loadAppConfig({ logger: (l) => log(l) });
-startConsoleServer({ port: CONSOLE_PORT, logger: log });
+startConsoleServer({
+  port: CONSOLE_PORT,
+  logger: log,
+  gatewayClient: client,   // 会话列表/立即唤醒/初始提示词 经网关 HMAC 客户端代理
+  adapterId: cfg.adapterId,
+});
 
 // ── 驱动拉取循环 ─────────────────────────────────────────────────────────────
 let watermark = null; // driver 返回的 watermark 令牌（进程内续传；驱动侧另有持久化）
@@ -250,14 +255,84 @@ async function deliverEnvelope(envelope, tag = '') {
   return result;
 }
 
+// ── owner 管理命令（对齐 qq ownerQQ 硬执行语义，2026-11-28）──────────────────
+// owner 的私聊文本命令不经模型、不上行：/reset 重置网关会话镜像，/status 回运行
+// 摘要，/help 列命令。水位照常推进（视为已消费）。命令通道独立于白名单——
+// fail-closed 下 owner 仍可自救。
+function clearBatchBuffer(convKey) {
+  const buf = batchBuffers.get(convKey);
+  if (buf?.timer) clearTimeout(buf.timer);
+  batchBuffers.delete(convKey);
+}
+
+async function handleOwnerCommand(msg) {
+  const kind = msg?.convKind === 'group' ? 'group' : 'private';
+  const convKey = `${kind}:${String(msg?.convId ?? '')}`;
+  const sessionKey = `wx:${cfg.adapterId}:${kind}:${String(msg?.convId ?? '')}`;
+  const command = String(msg?.text ?? '').trim();
+  const reply = (t) => wxActions.driverSend({ conversationId: String(msg?.convId ?? ''), kind, text: t });
+  try {
+    if (command === '/reset') {
+      const r = await client.stateUpdate({ action: 'reset', sessionKey, source: 'console' });
+      // stateUpdate 返回 http-client 包装 {ok,status,body}：业务结果在 body
+      const body = r?.body ?? r;
+      const ok = Boolean(r?.ok) && body?.ok !== false;
+      if (ok) {
+        WAKE_DECLARED.delete(sessionKey); // 新会话重新声明唤醒策略
+        clearBatchBuffer(convKey);        // 丢弃在途批次（内容属旧会话）
+      }
+      await reply(ok
+        ? `✅ 会话已重置（网关镜像已删除；初始提示词预写保留，下次消息重新注入一次）`
+        : `❌ 重置失败: ${body?.error?.message ?? r?.error ?? 'unknown'}`);
+      return;
+    }
+    if (command === '/status') {
+      let driver = { ok: false };
+      try {
+        const res = await fetch(`${DRIVER_URL}/health`);
+        if (res.ok) driver = await res.json();
+      } catch { /* 驱动离线保持默认 */ }
+      const c = getAppConfig();
+      const lines = [
+        `[wx-bridge 运行状态]`,
+        `驱动: ${driver.ok ? `在线 (wxLogin=${driver.wxLogin ? 1 : 0}, uia=${driver.uiaReady ? 1 : 0}, 队列=${driver.sendPending ?? 0}, 运行=${driver.uptimeS ?? 0}s)` : '离线'}`,
+        `网关: ${cfg.url} (${client.transport?.mode ?? cfg.transport ?? 'auto'})`,
+        `暂停: ${c.paused ? '是（上行已暂停）' : '否'}`,
+        `窗口: windowSize=${c.windowSize} 单条≤${c.windowMaxChars} 预算≤${c.windowBudgetChars}`,
+        `白名单: 私聊${c.allowPrivate.length} 群${c.allowGroup.length} 空名单放行=${c.allowAllWhenEmpty ? '开' : '关（fail-closed）'}`,
+        `发送: 单条≤${c.maxTextLength || '不限'} 字, 批次窗口=${BATCH_WINDOW_MS}ms, 在途批次=${batchBuffers.size}`,
+      ];
+      await reply(lines.join('\n'));
+      return;
+    }
+    if (command === '/help') {
+      await reply('[wx-bridge 管理命令]\n/reset 重置当前会话\n/status 运行状态\n/help 本帮助');
+      return;
+    }
+    await reply(`未知命令（${command.split(/\s+/)[0]}）；支持 /reset /status /help`);
+  } catch (error) {
+    log(`owner 命令执行失败: ${error?.message ?? error}`);
+    try { await reply(`❌ 命令执行异常: ${error?.message ?? error}`); } catch { /* 回信失败仅记日志 */ }
+  }
+}
+
 async function pollOnce() {
+  if (getAppConfig().paused === true) return 0; // 面板暂停：跳过拉取，驱动水位不推进
   const prevWatermark = watermark;
   const data = await driverMessages();
   const messages = Array.isArray(data.messages) ? data.messages : [];
   for (const msg of messages) {
+    const kind = msg?.convKind === 'group' ? 'group' : 'private';
+    // owner 管理命令（白名单判定之前——命令通道独立于白名单；不上行，水位照常推进）
+    const ownerWxid = getAppConfig().ownerWxid;
+    if (ownerWxid && kind === 'private'
+      && String(msg?.senderId ?? '') === ownerWxid
+      && String(msg?.text ?? '').startsWith('/')) {
+      handleOwnerCommand(msg).catch((e) => log(`owner 命令异常: ${e?.message ?? e}`));
+      continue;
+    }
     // 白名单过滤（面板可配，热生效）：名单外的会话视为已消费——正常推进水位，
     // 不上行、不重投。
-    const kind = msg?.convKind === 'group' ? 'group' : 'private';
     if (!isConversationAllowed(kind, String(msg?.convId ?? ''))) continue;
     if (BATCH_WINDOW_MS <= 0) {
       // 批次窗口关闭（面板/env 可设 0）：逐条立即上行

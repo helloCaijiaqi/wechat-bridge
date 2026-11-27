@@ -114,7 +114,12 @@ button:disabled { opacity: .5; cursor: wait; }
     <div class="row">
       <label for="allowAllWhenEmpty">空名单放行</label>
       <input type="checkbox" id="allowAllWhenEmpty" style="width:16px;height:16px">
-      <span class="hint">勾选 = 名单为空时全部放行（当前线上语义）；取消 = 名单为空则该类会话全部拦截。黑名单命中始终拦截。</span>
+      <span class="hint">默认关（对齐 qq fail-closed）：名单为空时该类会话全部拦截，需显式加白才放行；勾选 = 空名单全放行。黑名单命中始终拦截。</span>
+    </div>
+    <div class="row">
+      <label for="ownerWxid">管理员 wxid</label>
+      <input type="text" id="ownerWxid" placeholder="wxid_xxx（空 = 命令通道关闭）">
+      <span class="hint">该 wxid 的私聊消息可用 /reset /status /help 桥接管理命令（不经模型）</span>
     </div>
   </div>
 
@@ -125,12 +130,44 @@ button:disabled { opacity: .5; cursor: wait; }
       <input type="number" id="maxTextLength" min="0" step="50">
       <span class="hint">0 = 不限；超长自动截断（默认 500，对齐 qq maxMessageChars；端到端节流由驱动层负责）</span>
     </div>
+    <div class="row">
+      <label for="paused">暂停上行</label>
+      <input type="checkbox" id="paused" style="width:16px;height:16px">
+      <span class="hint">暂停后驱动消息保留在 DB（水位不推进），恢复后一并上行；已进行的会话与控制台不受影响</span>
+    </div>
   </div>
 
   <div class="card">
     <h2>运行状态</h2>
     <div class="kv" id="status-kv"><span class="muted">加载中…</span></div>
     <div class="row" style="margin-top:12px"><button id="btn-refresh">刷新状态</button></div>
+  </div>
+
+  <div class="card">
+    <h2>会话管理</h2>
+    <div class="row">
+      <button id="btn-sessions">加载网关会话列表</button>
+      <span class="hint">数据来自网关状态镜像（GATEWAY_STATE=on 时可用）</span>
+    </div>
+    <div id="sessions-box" style="display:none;margin-top:8px">
+      <table id="sessions-table" style="width:100%;border-collapse:collapse;font-size:12px">
+        <thead><tr style="color:var(--muted);text-align:left">
+          <th style="padding:4px 6px">会话</th><th>未读</th><th>唤醒模式</th><th>预写提示词</th><th>操作</th>
+        </tr></thead>
+        <tbody id="sessions-body"></tbody>
+      </table>
+    </div>
+    <div class="row" style="align-items:flex-start;margin-top:12px">
+      <label for="ip-session">初始提示词</label>
+      <div style="flex:1">
+        <input type="text" id="ip-session" placeholder="会话 key（wx:adapterId:private:wxid），也可点上表「预写」自动填入" style="width:100%;margin-bottom:6px">
+        <textarea id="ip-text" placeholder="操作者预写的会话初始提示词（≤2000 字，会话首轮注入一次；对齐 qq initial-prompts 语义）。留空保存 = 清除预写。"></textarea>
+        <div class="row" style="margin-top:6px">
+          <button id="btn-ip-save">保存初始提示词</button>
+          <span id="ip-hint" class="hint"></span>
+        </div>
+      </div>
+    </div>
   </div>
 
   <div class="row" style="margin-top:16px">
@@ -176,9 +213,49 @@ function fillForm(cfg) {
   $('allowGroup').value = (cfg.allowGroup ?? []).join('\n');
   $('denyPrivate').value = (cfg.denyPrivate ?? []).join('\n');
   $('denyGroup').value = (cfg.denyGroup ?? []).join('\n');
-  $('allowAllWhenEmpty').checked = cfg.allowAllWhenEmpty !== false;
+  $('allowAllWhenEmpty').checked = cfg.allowAllWhenEmpty === true;
   $('maxTextLength').value = cfg.maxTextLength;
+  $('ownerWxid').value = cfg.ownerWxid ?? '';
+  $('paused').checked = cfg.paused === true;
 }
+
+// ── 会话管理（网关状态镜像代理）───────────────────────────────────────────
+async function loadSessions() {
+  const j = await api('/api/sessions');
+  const box = $('sessions-box');
+  if (!j.ok) {
+    box.style.display = '';
+    $('sessions-body').innerHTML = `<tr><td colspan="5" class="muted">加载失败：${j.error || j.reason || '未知'}（网关 GATEWAY_STATE=on 时可用）</td></tr>`;
+    return;
+  }
+  const rows = (j.sessions ?? []).map((s) => {
+    const mode = s.wakeMode === 'active' ? '活跃' : '潜水';
+    const ip = s.initialPrompt ? (s.initialPromptInjectedAt ? '已注入' : '待注入') : '—';
+    return `<tr style="border-top:1px solid var(--line)">
+      <td style="padding:4px 6px;font-family:monospace">${s.sessionKey}</td>
+      <td>${s.unreadCount ?? 0}</td>
+      <td>${mode}${s.infinite === true ? '（无限）' : ''}</td>
+      <td>${ip}</td>
+      <td style="white-space:nowrap">
+        <button style="padding:2px 10px" onclick="wakeSession('${s.sessionKey}')">唤醒</button>
+        <button style="padding:2px 10px;background:var(--amber)" onclick="presetPrompt('${s.sessionKey}')">预写</button>
+        <button style="padding:2px 10px;background:var(--red)" onclick="resetSession('${s.sessionKey}')">重置</button>
+      </td>
+    </tr>`;
+  });
+  box.style.display = '';
+  $('sessions-body').innerHTML = rows.length
+    ? rows.join('')
+    : '<tr><td colspan="5" class="muted">暂无会话（等第一条消息上行后出现）</td></tr>';
+}
+
+async function wakeSession(key) { toast((await api('/api/wake', { method: 'POST', body: JSON.stringify({ sessionKey: key }) })).ok ? '已触发唤醒' : '唤醒失败', false); loadSessions(); }
+async function resetSession(key) {
+  if (!confirm(`重置会话 ${key}？（清网关镜像；预写提示词保留）`)) return;
+  toast((await api('/api/reset', { method: 'POST', body: JSON.stringify({ sessionKey: key }) })).ok ? '已重置' : '重置失败');
+  loadSessions();
+}
+function presetPrompt(key) { $('ip-session').value = key; $('ip-text').focus(); }
 
 function setBadge(id, ok, onText, offText) {
   const el = $(id);
@@ -222,6 +299,8 @@ async function saveAll() {
         denyGroup: $('denyGroup').value.split('\n').map((s) => s.trim()).filter(Boolean),
         allowAllWhenEmpty: $('allowAllWhenEmpty').checked,
         maxTextLength: Math.max(0, Number($('maxTextLength').value) || 0),
+        ownerWxid: $('ownerWxid').value.trim(),
+        paused: $('paused').checked,
       }),
     });
     fillForm(j.config);
@@ -234,6 +313,17 @@ async function saveAll() {
 
 $('btn-save').addEventListener('click', saveAll);
 $('btn-refresh').addEventListener('click', refreshStatus);
+$('btn-sessions').addEventListener('click', () => loadSessions().catch((e) => toast('加载失败：' + e.message, true)));
+$('btn-ip-save').addEventListener('click', async () => {
+  const key = $('ip-session').value.trim();
+  if (!key) { toast('请填会话 key（或从上表点「预写」）', true); return; }
+  const j = await api('/api/initial-prompt', {
+    method: 'POST',
+    body: JSON.stringify({ sessionKey: key, initialPrompt: $('ip-text').value }),
+  });
+  if (j.ok) { toast('初始提示词已保存'); $('ip-hint').textContent = '上次保存：' + new Date().toLocaleTimeString(); }
+  else toast('保存失败：' + (j.error || j.reason || '未知'), true);
+});
 $('btn-login').addEventListener('click', () => {
   localStorage.setItem('wxb_token', $('token-input').value.trim());
   location.reload();
