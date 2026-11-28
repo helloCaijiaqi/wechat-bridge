@@ -25,6 +25,15 @@ import time
 from wechatauto import quick_send
 from wechatauto.guia import WeChatGUI
 
+
+def _dbg(msg: str) -> None:
+    """mmsys 切默认设备诊断日志（2026-11-28 临时；恢复稳定后可降噪）。"""
+    try:
+        from wxread import _err
+        _err(f"[mmsys] {msg}")
+    except Exception:
+        pass
+
 # 相邻两条发送的最小间隔（防风控错峰；计划书要求 ≥10s）
 SEND_MIN_INTERVAL_S = 10.0
 # 队列积压上限：超过直接 429（rate_limited），不做无限排队
@@ -230,73 +239,121 @@ def _find_cable_capture_id() -> str | None:
 
 
 def _default_capture_id() -> str | None:
-    """当前默认录音设备端点 ID（发完恢复用）。COM IMMDeviceEnumerator。"""
+    """当前默认录音设备端点 ID（发完恢复用）。pycaw 的 IMMDeviceEnumerator
+    （comtypes 1.4.17 手写接口的接口 out 参数会被拒——pycaw 定义经大版本验证）。"""
     try:
-        import comtypes
-        from comtypes import CLSCTX_ALL, COMMETHOD, GUID, HRESULT
-        from ctypes import POINTER, c_void_p
-        from ctypes.wintypes import LPCWSTR
+        from comtypes import CLSCTX_ALL, CoCreateInstance
 
-        class IMMDevice(comtypes.IUnknown):
-            _iid_ = GUID('{D666063F-1587-4E43-81F1-B948E807363F}')
-            _methods_ = [
-                COMMETHOD([], HRESULT, 'Activate', (['in'], c_void_p), (['in'], c_void_p), (['out'], POINTER(c_void_p))),
-                COMMETHOD([], HRESULT, 'OpenPropertyStore', (['in'], c_void_p), (['out'], POINTER(c_void_p))),
-                COMMETHOD([], HRESULT, 'GetId', (['out'], POINTER(LPCWSTR))),
-                COMMETHOD([], HRESULT, 'GetState', (['out'], POINTER(c_void_p))),
-            ]
+        from pycaw.constants import CLSID_MMDeviceEnumerator, EDataFlow, ERole
+        from pycaw.pycaw import IMMDeviceEnumerator
 
-        class IMMDeviceEnumerator(comtypes.IUnknown):
-            _iid_ = GUID('{A95664D2-9614-4F35-A746-DE8DB63617E6}')
-            _methods_ = [
-                COMMETHOD([], HRESULT, 'EnumAudioEndpoints', (['in'], c_void_p), (['in'], c_void_p), (['out'], POINTER(c_void_p))),
-                COMMETHOD([], HRESULT, 'GetDefaultAudioEndpoint', (['in'], c_void_p), (['in'], c_void_p), (['out'], POINTER(IMMDevice))),
-                COMMETHOD([], HRESULT, 'GetDevice', (['in'], LPCWSTR), (['out'], POINTER(IMMDevice))),
-            ]
-
-        enum = comtypes.CoCreateInstance(
-            GUID('{BCDE0395-E52F-467C-8E3D-C4579291692E}'),
-            interface=IMMDeviceEnumerator, clsctx=CLSCTX_ALL)
-        dev = enum.GetDefaultAudioEndpoint(1, 0)  # eCapture=1, eConsole=0
+        enum = CoCreateInstance(CLSID_MMDeviceEnumerator,
+                                interface=IMMDeviceEnumerator, clsctx=CLSCTX_ALL)
+        dev = enum.GetDefaultAudioEndpoint(EDataFlow.eCapture.value,
+                                           ERole.eConsole.value)
         return str(dev.GetId())
     except Exception:
         return None
 
 
-def _set_default_capture(endpoint_id: str) -> bool:
-    """PolicyConfig COM 设默认录音设备（三个 role 全设，微信任一口径都跟随）。"""
-    if not endpoint_id:
+def _default_capture_name() -> str | None:
+    """当前默认录音设备的 FriendlyName（mmsys 恢复用）。"""
+    try:
+        eid = _default_capture_id()
+        if not eid or "." not in eid:
+            return None
+        guid = eid.rsplit(".", 1)[-1]
+        import winreg
+
+        key = winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            rf"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{{{guid}}}"
+            if not guid.startswith("{") else
+            rf"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{guid}")
+        with key, winreg.OpenKey(key, "Properties") as pk:
+            # mmsys 列表项 Name = 端点 device description（如「麦克风」/
+            # 「CABLE Output」），非 FriendlyName——恢复匹配必须用同字段
+            return str(winreg.QueryValueEx(
+                pk, "{a45c254e-df1c-4efd-8020-67d146a850e0},2")[0])
+    except Exception:
+        return None
+
+
+def _set_default_capture(name_substr: str) -> bool:
+    """mmsys.cpl UIA 设默认录音设备（PolicyConfig COM 在本机未注册，
+    CoCreateInstance REGDB_E_CLASSNOTREV——声音控制面板是唯一官方路）。
+
+    流程：开录制选项卡 → 选中名称匹配的列表项 → 「设为默认值」→ 确定。"""
+    if not name_substr:
         return False
     try:
+        import subprocess
+
         import comtypes
-        from comtypes import CLSCTX_ALL, COMMETHOD, GUID, HRESULT
-        from ctypes import c_int, POINTER, c_void_p
-        from ctypes.wintypes import LPCWSTR
 
-        class IPolicyConfig(comtypes.IUnknown):
-            _iid_ = GUID('{F8679F50-850A-41CF-9C72-430F290290C8}')
-            _methods_ = [
-                COMMETHOD([], HRESULT, 'GetMixFormat', (['in'], LPCWSTR), (['out'], POINTER(c_void_p))),
-                COMMETHOD([], HRESULT, 'GetDeviceFormat', (['in'], LPCWSTR), (['in'], c_int), (['out'], POINTER(c_void_p))),
-                COMMETHOD([], HRESULT, 'ResetDeviceFormat', (['in'], LPCWSTR)),
-                COMMETHOD([], HRESULT, 'SetDeviceFormat', (['in'], LPCWSTR), (['in'], c_void_p), (['in'], c_void_p)),
-                COMMETHOD([], HRESULT, 'GetProcessingPeriod', (['in'], LPCWSTR), (['out'], POINTER(c_void_p))),
-                COMMETHOD([], HRESULT, 'SetProcessingPeriod', (['in'], LPCWSTR), (['in'], c_void_p)),
-                COMMETHOD([], HRESULT, 'GetShareMode', (['in'], LPCWSTR), (['out'], POINTER(c_void_p))),
-                COMMETHOD([], HRESULT, 'SetShareMode', (['in'], LPCWSTR), (['in'], c_void_p)),
-                COMMETHOD([], HRESULT, 'GetPropertyValue', (['in'], LPCWSTR), (['in'], c_void_p), (['out'], POINTER(c_void_p))),
-                COMMETHOD([], HRESULT, 'SetPropertyValue', (['in'], LPCWSTR), (['in'], c_void_p), (['in'], c_void_p)),
-                COMMETHOD([], HRESULT, 'SetDefaultEndpoint', (['in'], LPCWSTR), (['in'], c_int)),
-                COMMETHOD([], HRESULT, 'SetEndpointVisibility', (['in'], LPCWSTR), (['in'], c_int)),
-            ]
+        import uiautomation as auto
 
-        pcl = comtypes.CoCreateInstance(
-            GUID('{870af99c-48d1-428c-92a5-16d2444f16c7e}'),
-            interface=IPolicyConfig, clsctx=CLSCTX_ALL)
-        for role in (0, 1, 2):  # Console / Multimedia / Communications
-            pcl.SetDefaultEndpoint(endpoint_id, role)
+        comtypes.CoInitialize()  # 发送在 worker 线程跑——COM 必须按线程初始化
+
+        subprocess.Popen("control.exe mmsys.cpl,,1", shell=True)
+        win = None
+        deadline = time.time() + 8
+        while time.time() < deadline and win is None:
+            for c in auto.GetRootControl().GetChildren():
+                if c.ClassName == "#32770" and "声音" in (c.Name or ""):
+                    win = c
+                    break
+            if win is None:
+                time.sleep(0.4)
+        if win is None:
+            _dbg(f"set_default({name_substr}): 未找到声音对话框")
+            return False
+        win.SetActive()  # Alt+S 快捷键发给前台窗口——必须先激活对话框
+        time.sleep(0.3)
+        lst = win.ListControl(searchDepth=6, AutomationId="1000")
+        if not lst.Exists(2, 0.3):
+            _dbg(f"set_default({name_substr}): 列表未找到")
+            return False
+        target = None
+        for item in lst.GetChildren():
+            if item.ControlTypeName == "ListItemControl" and \
+                    name_substr.lower() in (item.Name or "").lower():
+                target = item
+                break
+        if target is None:
+            _dbg(f"set_default({name_substr}): 列表项未找到")
+            return False
+        try:
+            target.GetSelectionItemPattern().Select()  # 不依赖前台
+        except Exception as e:
+            _dbg(f"set_default({name_substr}): Select 异常 {type(e).__name__}")
+        time.sleep(0.4)
+        # 「设为默认值」SplitButton（aid=1002）：优先 Invoke，Alt+S 兜底
+        switched = False
+        try:
+            btn = win.ButtonControl(searchDepth=8, AutomationId="1002")
+            if btn.Exists(1, 0.3) and btn.IsEnabled:
+                btn.GetInvokePattern().Invoke()
+                switched = True
+        except Exception as e:
+            _dbg(f"set_default({name_substr}): 按钮 Invoke 异常 {type(e).__name__}")
+        if not switched:
+            _dbg(f"set_default({name_substr}): 走 Alt+S 兜底")
+            win.SendKeys("{Alt}s")
+        time.sleep(0.4)
+        ok_btn = win.ButtonControl(searchDepth=4, Name="确定")
+        if ok_btn.Exists(1, 0.3):
+            try:
+                ok_btn.GetInvokePattern().Invoke()
+            except Exception:
+                win.SendKeys("{Enter}")
         return True
-    except Exception:
+    except Exception as e:
+        try:
+            from wxread import _err
+            _err(f"_set_default_capture({name_substr}) 异常: {type(e).__name__}: {e}")
+        except Exception:
+            pass
         return False
 
 
@@ -314,15 +371,24 @@ def _play_wav_on_device(wav_path: str, name_substr: str = "CABLE Input") -> bool
             break
     if dev_idx is None:
         return False
+    import numpy as np
+
     with wave.open(wav_path, "rb") as w:
         rate, ch, sw, frames = (w.getframerate(), w.getnchannels(),
                                 w.getsampwidth(), w.readframes(w.getnframes()))
-    dtype = {1: "int8", 2: "int16", 4: "int32"}.get(sw, "int16")
-    out = sd.OutputStream(samplerate=rate, channels=ch, dtype=dtype,
+    # WAV 采样宽度 → sounddevice/numpy dtype（8bit 为 unsigned；24bit 罕见不支持）
+    np_dtype = {1: np.uint8, 2: np.int16, 4: np.int32}.get(sw)
+    if np_dtype is None:
+        return False  # GPT-SoVITS 产物 16/32bit，24bit 不支持
+    data = np.frombuffer(frames, dtype=np_dtype)
+    if ch > 1:
+        data = data.reshape(-1, ch)
+    sd_dtype = {1: "uint8", 2: "int16", 4: "int32"}[sw]
+    out = sd.OutputStream(samplerate=rate, channels=ch, dtype=sd_dtype,
                           device=dev_idx)
     out.start()
     try:
-        out.write(frames)
+        out.write(data)
     finally:
         out.stop()
         out.close()
@@ -357,11 +423,13 @@ def _quick_send_voice_one(task: dict) -> dict:
         return {"ok": False, "channel": _CHANNEL_FALLBACK, "verified": False,
                 "reason": f"wav_too_long({dur:.0f}s>55s)"}
 
-    cable_id = _find_cable_capture_id()
-    if not cable_id:
+    if not _find_cable_capture_id():
         return {"ok": False, "channel": _CHANNEL_FALLBACK, "verified": False,
                 "reason": "vb_cable_missing"}
-    orig_id = _default_capture_id()
+    import comtypes
+
+    comtypes.CoInitialize()  # worker 线程 COM 初始化（pycaw/uiautomation 都依赖）
+    orig_name = _default_capture_name()  # 切换前记录（mmsys 恢复用显示名）
 
     u32 = ctypes.windll.user32
     DOWN, UP = 0x0002, 0x0004
@@ -395,10 +463,13 @@ def _quick_send_voice_one(task: dict) -> dict:
         r = btn.BoundingRectangle
         x, y = (r.left + r.right) // 2, (r.top + r.bottom) // 2
 
-        if not _set_default_capture(cable_id):
+        if not _set_default_capture("CABLE Output"):
             return {"ok": False, "channel": _CHANNEL_FALLBACK, "verified": False,
                     "reason": "capture_switch_failed"}
         time.sleep(0.6)  # 等微信跟随默认设备切换
+        # mmsys 对话框抢过前台：重新前置微信（长按按钮需要前台）
+        u32.SetForegroundWindow(int(wx.main_hwnd))
+        time.sleep(0.5)
         try:
             u32.SetCursorPos(x, y)
             time.sleep(0.15)
@@ -422,10 +493,21 @@ def _quick_send_voice_one(task: dict) -> dict:
             u32.mouse_event(UP, 0, 0, 0, 0)
             ok = True
         finally:
-            if orig_id:
-                _set_default_capture(orig_id)  # 无论成败恢复原录音设备
+            if orig_name and not _set_default_capture(orig_name):
+                try:  # 恢复失败必须可见（默认设备滞留 CABLE 影响用户麦克风）
+                    from wxread import _err
+                    _err(f"send_voice 录音设备恢复失败: {orig_name}")
+                except Exception:
+                    pass
     except Exception as e:
+        import traceback
+
         reason = f"driver_error:{type(e).__name__}"
+        try:
+            from wxread import _err
+            _err(f"send_voice traceback: {traceback.format_exc()[-800:]}")
+        except Exception:
+            pass
     elapsed = round(time.time() - t0, 2)
     return {
         "ok": ok,

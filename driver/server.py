@@ -138,6 +138,26 @@ class Driver:
             result["verifySkipped"] = "group"
         return result, (429 if result.get("reason") == "rate_limited" else 200)
 
+    def send_voice(self, body: dict) -> tuple:
+        """语音发送（2026-11-28，对齐 qq send_voice）：桥侧 fileRef 白名单校验，
+        驱动只收**本地路径** + 走同一发送队列（同一错峰纪律）。wav 是 memory
+        资产唯一份（media/qq/audio/ma_xxx.out.wav）——**成功不删**（与图片临时
+        文件相反）。"""
+        conv_id = str(body.get("convId") or "").strip()
+        conv_kind = str(body.get("convKind") or "").strip()
+        voice = str(body.get("voice") or "").strip()
+        if not conv_id or not voice:
+            return {"ok": False, "reason": "bad_request: convId/voice required"}, 400
+        if not os.path.isfile(voice):
+            return {"ok": False, "reason": "bad_request: voice 路径不存在"}, 400
+        if not self.reader.login_ok():
+            return {"ok": False, "reason": "wx_not_logged_in"}, 503
+        display_name = self.reader.resolve_display_name(conv_id)
+        result = self.throttler.enqueue({"conv_id": conv_id,
+                                         "display_name": display_name,
+                                         "voice": voice, "text": "", "verify": False})
+        return result, (200 if result.get("ok") else 422)
+
 
 class Handler(BaseHTTPRequestHandler):
     driver: Driver = None  # 由 main 注入
@@ -233,26 +253,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(500, {"ok": False, "reason": f"{type(e).__name__}: {e}"})
             except Exception:
                 pass
-
-    def send_voice(self, body: dict) -> tuple:
-        """语音发送（2026-11-28，对齐 qq send_voice）：桥侧 fileRef 白名单校验，
-        驱动只收**本地路径** + 走同一发送队列（同一错峰纪律）。wav 是 memory
-        资产唯一份（media/qq/audio/ma_xxx.out.wav）——**成功不删**（与图片临时
-        文件相反）。"""
-        conv_id = str(body.get("convId") or "").strip()
-        conv_kind = str(body.get("convKind") or "").strip()
-        voice = str(body.get("voice") or "").strip()
-        if not conv_id or not voice:
-            return {"ok": False, "reason": "bad_request: convId/voice required"}, 400
-        if not os.path.isfile(voice):
-            return {"ok": False, "reason": "bad_request: voice 路径不存在"}, 400
-        if not self.reader.login_ok():
-            return {"ok": False, "reason": "wx_not_logged_in"}, 503
-        display_name = self.reader.resolve_display_name(conv_id)
-        result = self.throttler.enqueue({"conv_id": conv_id,
-                                         "display_name": display_name,
-                                         "voice": voice, "text": "", "verify": False})
-        return result, (200 if result.get("ok") else 422)
 
     def do_POST(self):
         path_name = urlparse(self.path).path

@@ -70,3 +70,77 @@
 2026-11-28 07:13:43 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
 2026-11-28 07:13:54 [PIL.Image] [DEBUG] [Image.py:421]  Importing PngImagePlugin
 2026-11-28 07:14:03 [wechatauto] [DEBUG] [media.py:2110]  语音 filehelper/8 取不到音频，原因=audio_not_downloaded（download_status=0）
+2026-11-28 11:58:04 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 11:58:04 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 11:58:04 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(-31989, -32000, -30669, -31040)
+2026-11-28 11:58:07 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 11:58:08 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 11:58:27 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 11:58:28 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 11:58:28 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 11:58:28 [wechatauto] [INFO] [guia.py:1153]  自动最小化遮挡窗口 1 个（累计待还原 1 个）
+2026-11-28 11:58:29 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 11:58:30 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 12:07:22 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 12:07:22 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 12:07:22 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(-31989, -32000, -30669, -31040)
+2026-11-28 12:07:24 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 12:07:25 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 12:07:48 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 12:07:48 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 12:07:48 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 12:07:48 [wechatauto] [INFO] [guia.py:1153]  自动最小化遮挡窗口 1 个（累计待还原 1 个）
+2026-11-28 12:07:50 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 12:07:50 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 12:08:39 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 12:08:39 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 12:08:39 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 12:08:41 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 12:08:42 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 12:09:35 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 12:09:35 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 12:09:35 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(-31989, -32000, -30669, -31040)
+2026-11-28 12:09:38 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 12:09:38 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 12:10:53 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 12:10:53 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 12:10:53 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 12:10:53 [wechatauto] [INFO] [guia.py:1153]  自动最小化遮挡窗口 1 个（累计待还原 1 个）
+2026-11-28 12:10:54 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 12:10:55 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 12:12:17 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 12:12:17 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 12:12:17 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 12:12:19 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 12:12:19 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 12:12:35 [wechatauto] [DEBUG] [media.py:2110]  语音 filehelper/9 取不到音频，原因=audio_not_downloaded（download_status=0）
+2026-11-28 12:13:43 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 12:13:43 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 12:13:43 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 12:13:45 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 12:13:45 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 12:14:01 [wechatauto] [DEBUG] [media.py:2077]  语音 filehelper/10 取不到：消息行缺失或没有 server_id
+2026-11-28 12:14:56 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 12:14:57 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 12:14:57 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 12:14:58 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 12:14:59 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 12:15:14 [wechatauto] [DEBUG] [media.py:2077]  语音 filehelper/11 取不到：消息行缺失或没有 server_id
+2026-11-28 12:16:04 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 12:16:04 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 12:16:04 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(300, 60, 1620, 1020)
+2026-11-28 12:16:06 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 12:16:06 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 12:16:24 [wechatauto] [DEBUG] [media.py:2110]  语音 filehelper/12 取不到音频，原因=audio_not_downloaded（download_status=0）
+2026-11-28 12:18:01 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 12:18:01 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 12:18:01 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(-31989, -32000, -30669, -31040)
+2026-11-28 12:18:04 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 12:18:04 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 12:18:23 [wechatauto] [DEBUG] [media.py:2077]  语音 filehelper/13 取不到：消息行缺失或没有 server_id
+2026-11-28 12:19:55 [wechatauto] [DEBUG] [guia.py:301]  WinInput 初始化，屏幕尺寸：1920x1080
+2026-11-28 12:19:55 [wechatauto] [INFO] [guia.py:932]  已加载布局校准（wide）：sidebar_ratio=0.220
+2026-11-28 12:19:55 [wechatauto] [INFO] [guia.py:548]  WeChatGUI 初始化成功：hwnd=9374808, render=20907964, rect=(-31989, -32000, -30669, -31040)
+2026-11-28 12:19:58 [wechatauto] [INFO] [guia.py:1576]  已启用 UIA 驱动（混合路径：UIA 优先，OCR 兜底）
+2026-11-28 12:19:58 [wechatauto] [DEBUG] [uia_driver.py:1214]  聊天页那一片已经渲染，不点导航栏
+2026-11-28 12:20:18 [wechatauto] [DEBUG] [media.py:2110]  语音 filehelper/14 取不到音频，原因=audio_not_downloaded（download_status=0）

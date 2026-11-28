@@ -180,3 +180,28 @@ cd c:\wechat-bridge\spike
 - 装配：wx 七动作（+send_voice）；桥 manifest 七条目；gateway passthrough 桩 1:1；wx-chat 预设语音口径（接收自动转写 + chat_voice_send 协议）
 - 依赖：Python310 新增 sounddevice 0.5.6（wheel 自带 PortAudio）；comtypes 1.4.17 已有（PolicyConfig COM 切默认设备）
 - 已知限制：wav >55s 拒绝（微信 60s 上限 + gateway 25s 投递超时）；微信是否动态跟随默认设备切换待 VB-Cable 装好后实测（可能需重启微信）；测试基线 bridge 22/22、gateway media-send 9/9 + qq-tools 13/13（全量 340/341，1 个 adapter-tools-retry 时序 flaky 与本次无关）
+
+## 15. VB-Cable 安装 + 语音发送真机闭环（2026-11-28 第五轮）
+
+### 安装
+- 官方包 VBCABLE_Driver_Pack46.zip（download.vb-audio.com，1.29MB，微软认证签名）→ `VBCABLE_Setup_x64.exe -h -i` 静默安装（Start-Process -Verb RunAs 提权，用户点 UAC）→ **端点 5 秒即出现**，无需重启系统（官方文档说建议重启，实测驱动即装即用）
+- 双端验证：录音端 CABLE Output（`_find_cable_capture_id`）+ 播放端 CABLE Input（sounddevice 枚举）均 ACTIVE
+
+### 设备切换路线三轮演进（重要教训）
+1. ~~PolicyConfig COM（CLSID 870af99c-171d-4f9e-a681-7d40ea5f887d）~~：**本机未注册**（HKCR\CLSID 无此键，reg query 0 matches，CoCreateInstance REGDB_E_CLASSNOTREV）——社区广泛使用的 PolicyConfigClient 在本机是死路；且首个 CLSID `870af99c-48d1-428c-92a5-16d2444f16c7e` 是记错的，正确未注册
+2. comtypes 1.4.17 手写 IMMDeviceEnumerator/接口 out 参数（POINTER(接口类型)）直接 TypeError 拒收 → **改用 pycaw**（活跃维护，`GetDefaultAudioEndpoint(eCapture, eConsole).GetId()` 验证通过）
+3. **最终路线：mmsys.cpl UIA**（`control.exe mmsys.cpl,,1` 直接开录制选项卡）：SysListView32 aid=1000 列表项（Name=端点描述名，如「麦克风」/「CABLE Output」）→ `GetSelectionItemPattern().Select()`（不依赖前台）→「设为默认值」SplitButton aid=1002 `GetInvokePattern().Invoke()`（Alt+S `{Alt}s` 兜底，**必须先 win.SetActive()** 否则快捷键打给前台微信）→ 确定按钮 Invoke。恢复用 `_default_capture_name()`（pycaw id→注册表 Properties `{a45c254e-...},2` 描述名，注意不是 FriendlyName `{b3f8fa53-...},6`）
+
+### e2e 排障修复（4 个 bug）
+| 症状 | 根因 | 修复 |
+|---|---|---|
+| `'Driver' object has no attribute 'send_voice'` | send_voice 方法被插进 HTTP Handler 类（do_POST 前），调用方是 Driver 实例 | 挪到 Driver 类（send_image 旁） |
+| `capture_switch_failed` | PolicyConfig 未注册（上文） | mmsys UIA 路线 |
+| `dtype mismatch: 'bytes1382400' vs 'int16'` | sounddevice OutputStream.write 不吃裸 bytes | numpy frombuffer 按采样宽度映射（sw=2→int16；24bit 不支持） |
+| finally 恢复从不执行 | **worker 线程 COM 未初始化**：`_default_capture_name()`（pycaw）在线程里抛异常返回 None，`if orig_name` 静默跳过 | `_quick_send_voice_one` 入口 `comtypes.CoInitialize()`；另加恢复失败落盘日志 |
+
+### 真机闭环结论（filehelper 自环 ×3）
+- 发送：`ok=true`，DB 落 type=语音，voicelength 2280/2260/2300ms ≈ wav 实际时长（2.3s）——**无静音裁剪**（对比外放拾音 3s→1s），VB-Cable 注入内容完整
+- 恢复：麦克风→切 CABLE→发送→恢复麦克风 循环稳定（恢复校验纳入判定）
+- 待用户侧验证：语音内容（自己发的语音不落 VoiceInfo 无法解回；手机端 filehelper 可听）
+- 诊断纪律：`_set_default_capture` 决策点日志（[mmsys] 前缀）与恢复失败日志已入 driver.log——首次稳定运行后可降噪
