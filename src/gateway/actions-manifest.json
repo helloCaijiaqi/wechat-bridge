@@ -88,6 +88,19 @@
           "caption": { "type": "string", "maxLength": 300, "description": "随图配文（独立文本消息发送）" }
         }
       }
+    },
+    {
+      "type": "send_voice",
+      "summary": "发送语音（memory 合成产物 wav 直发；fileRef 限白名单媒体目录；VB-Cable 注入语音气泡）",
+      "kind": "write",
+      "wired": true,
+      "payloadSchema": {
+        "type": "object",
+        "properties": {
+          "voice": { "type": "string", "maxLength": 1024, "description": "本地 wav 路径（限白名单媒体目录，通常为 memory 语音合成产物）" }
+        },
+        "required": ["voice"]
+      }
     }
   ]
 }

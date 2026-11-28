@@ -31,6 +31,10 @@ DEFAULT_SKIP_USERS = {"newsapp", "weixin", "floatbottle", "qmessage"}
 MEDIA_SHARED_DIR = os.environ.get(
     "WX_MEDIA_DIR", r"C:\memory-mcp\state\data\media\wx\img")
 MEDIA_STAGING_DIR = os.path.join(MEDIA_SHARED_DIR, ".staging")
+# 语音落盘子树（与 qq 的 media/qq/audio 同构；memory ASR loadAudio 白名单内）
+VOICE_SHARED_DIR = os.environ.get(
+    "WX_VOICE_DIR", r"C:\memory-mcp\state\data\media\wx\audio")
+VOICE_STAGING_DIR = os.path.join(VOICE_SHARED_DIR, ".staging")
 MAX_MEDIA_BYTES = 50 * 1024 * 1024  # 对齐 qq MAX_MEDIA_BYTES
 
 
@@ -215,6 +219,67 @@ class WxReader:
                 pass
             return None
 
+    def _extract_voice(self, db: WeChatDB, conv_id: str, m: dict) -> dict | None:
+        """语音消息 → SILK 解码 WAV 落盘 memory 共享目录，返回 {kind,id,fileRef} 或 None。
+
+        SILK 为明文流（与图片密钥体系无关），silkdec.exe（包内自带）转 24kHz
+        WAV——memory 后台 ASR 只吃 wav/silk 解码失败即降级（silk 无法直转写）。
+        限制（库内实测）：微信只把界面上播放/接收过的语音写入 VoiceInfo，
+        未落盘的取不到 → 降级占位。内容寻址命名同图片（同音同 id）。"""
+        local_id = m.get("local_id")
+        if not local_id:
+            return None
+        cache_key = f"v:{conv_id}:{m.get('shard', 'x')}:{local_id}"
+        hit = self._media_cache.get(cache_key)
+        if hit and os.path.isfile(hit.get("fileRef") or ""):
+            return hit
+        md = self.downloader
+        if md is None:
+            return None
+        src = None
+        try:
+            os.makedirs(VOICE_STAGING_DIR, exist_ok=True)
+            src = md.download_voice(conv_id, int(local_id),
+                                    save_dir=VOICE_STAGING_DIR, to_wav=True)
+        except Exception as e:
+            _err(f"语音提取 {conv_id}/{local_id} 失败: {type(e).__name__}: {e}"[:180])
+            return None
+        if not src or not os.path.isfile(src):
+            return None  # 未播放/未落盘（VoiceInfo 缺失）或 SILK 解码失败
+        if not src.lower().endswith(".wav"):
+            # silkdec 不可用退回 .silk——ASR 链吃不了，按降级纪律放弃
+            _err(f"语音 {conv_id}/{local_id} 仅得 SILK（解码器缺失），降级")
+            try:
+                os.remove(src)
+            except Exception:
+                pass
+            return None
+        try:
+            with open(src, "rb") as f:
+                data = f.read()
+            os.remove(src)  # staging 一次性：读走即删
+            if not data or len(data) > MAX_MEDIA_BYTES:
+                return None
+            mid = media_id_from_bytes(data)
+            os.makedirs(VOICE_SHARED_DIR, exist_ok=True)
+            dest = os.path.join(VOICE_SHARED_DIR, f"{mid}.in.wav")
+            if not os.path.isfile(dest):  # 内容寻址：同音复用唯一份
+                with open(dest, "wb") as f:
+                    f.write(data)
+            item = {"kind": "voice", "id": mid, "fileRef": dest, "bytes": len(data)}
+            if len(self._media_cache) > 512:
+                self._media_cache.clear()
+            self._media_cache[cache_key] = item
+            return item
+        except Exception as e:
+            _err(f"语音落盘 {conv_id}/{local_id} 失败: {type(e).__name__}: {e}"[:180])
+            try:
+                if src and os.path.isfile(src):
+                    os.remove(src)
+            except Exception:
+                pass
+            return None
+
     def _map_message(self, db: WeChatDB, conv_id: str, m: dict) -> dict | None:
         content = m.get("content") or ""
         mtype = m.get("type") or ""
@@ -227,6 +292,8 @@ class WxReader:
 
         # 图片消息：解密落盘 + ma_ 占位符原位替换（对齐 qq 入站范式）；失败降级
         # [图片] 前缀。占位符 id 随后经 memory-mcp 识别工具（chat_media_describe）看图。
+        # 语音消息：SILK→WAV 落盘 + [语音|ma_xxx] 占位符；memory 后台 ASR 自动
+        # 转写 desc（登记即解析），DSH 经 chat_media_get 读文字（与 qq 全同构）。
         media_items: list = []
         if mtype == "图片" and m.get("local_id"):
             item = self._extract_image(db, conv_id, m)
@@ -235,6 +302,13 @@ class WxReader:
                 text = f"[图片|{item['id']}]"
             else:
                 text = "[图片]"
+        elif mtype == "语音" and m.get("local_id"):
+            item = self._extract_voice(db, conv_id, m)
+            if item:
+                media_items.append(item)
+                text = f"[语音|{item['id']}]"
+            else:
+                text = "[语音]"
         elif mtype not in ("文本", "Text"):
             text = f"[{mtype}] {text}".strip()
 

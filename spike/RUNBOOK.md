@@ -161,3 +161,22 @@ cd c:\wechat-bridge\spike
 | 装配 | ✅ | wx 六动作（发送四+读取两）→ 6 tools；gateway contracts media 契约通用无需改动 |
 | 预设 | ✅ | wx-chat agent.cordis.yml：占位符口径（chat_media_describe 看图）+ chat_image_send 协议 |
 | 已知限制 | 📌 | 图片解密依赖密钥缓存（首图可能触发内存扫描秒级）；本机无 .dat 档（对方发图未点开）时收不到原图（tier=best 降缩略图）；GIF 动图发送取首帧（位图无动图语义）；图片 DB 回读校验未启用（sender_id=2 文本口径，待验） |
+
+## 14. 语音能力全链路（2026-11-28 第四轮，接收对齐 qq ASR + 发送 VB-Cable 注入）
+
+### spike 关键结论（probe-voice-button.py 六轮真机实测，已删）
+| 事实 | 结果 |
+|---|---|
+| 语音气泡通道 | ✅ 存在：UIA「发语音 ( 按住右 Alt )」按钮（mmui::XButton）→ 鼠标长按 → 松手出录音浮层（×/波形/绿⬆）→ 点发送 → DB 落 type=语音（local_type=34，voicemsg XML）。用户判断正确，库内「微信不支持语音」只适用于转发语音 |
+| 键盘右 Alt 注入 | ❌ 自绘窗口不收 keybd_event，必须鼠标长按 |
+| 外放拾音注入 | ❌ 3s 录音被裁成 ~1s（AEC/静音裁剪），内容不可靠 |
+| 音频注入定案 | ✅ VB-Cable 虚拟声卡（用户选装）：发语音时切默认录音设备为 CABLE Output，wav 播放进 CABLE Input，发完恢复原设备 |
+| 自己发的语音 | 不落 VoiceInfo（download_voice 取不到），发送回读自验不可行 |
+| 接收语音能力 | ✅ wechatauto download_voice(to_wav)：SILK 明文流（无需解密），silkdec.exe 包内自带转 24kHz WAV；限制：微信只把界面上播放/接收过的语音写入 VoiceInfo |
+
+### 落地内容
+- 接收：driver `_extract_voice`（SILK→WAV→ma_ 内容寻址落盘 media/wx/audio→`[语音|ma_xxx]` 占位符+media 清单）→ memory 后台 ASR 自动转写 desc（media-analyzer loadAudio 实际支持绝对路径白名单内直读——旧注释残留误导；wx 子树零改动兼容，登记即解析与 qq 全同构）→ DSH 经 chat_media_get 读文字；失败降级 `[语音]`
+- 发送：gateway chat_voice_send（convertSend voice 分支平台无关零改动）→ 桥 send_voice handler（fileRef 白名单 + 仅 wav 校验，memory 资产唯一份不删）→ driver /send-voice → wxsend `_quick_send_voice_one`（VB-Cable 切设备→长按→同步播放→浮层发送→finally 恢复原设备）；未装 VB-Cable 显式 `vb_cable_missing`
+- 装配：wx 七动作（+send_voice）；桥 manifest 七条目；gateway passthrough 桩 1:1；wx-chat 预设语音口径（接收自动转写 + chat_voice_send 协议）
+- 依赖：Python310 新增 sounddevice 0.5.6（wheel 自带 PortAudio）；comtypes 1.4.17 已有（PolicyConfig COM 切默认设备）
+- 已知限制：wav >55s 拒绝（微信 60s 上限 + gateway 25s 投递超时）；微信是否动态跟随默认设备切换待 VB-Cable 装好后实测（可能需重启微信）；测试基线 bridge 22/22、gateway media-send 9/9 + qq-tools 13/13（全量 340/341，1 个 adapter-tools-retry 时序 flaky 与本次无关）

@@ -234,9 +234,29 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def send_voice(self, body: dict) -> tuple:
+        """语音发送（2026-11-28，对齐 qq send_voice）：桥侧 fileRef 白名单校验，
+        驱动只收**本地路径** + 走同一发送队列（同一错峰纪律）。wav 是 memory
+        资产唯一份（media/qq/audio/ma_xxx.out.wav）——**成功不删**（与图片临时
+        文件相反）。"""
+        conv_id = str(body.get("convId") or "").strip()
+        conv_kind = str(body.get("convKind") or "").strip()
+        voice = str(body.get("voice") or "").strip()
+        if not conv_id or not voice:
+            return {"ok": False, "reason": "bad_request: convId/voice required"}, 400
+        if not os.path.isfile(voice):
+            return {"ok": False, "reason": "bad_request: voice 路径不存在"}, 400
+        if not self.reader.login_ok():
+            return {"ok": False, "reason": "wx_not_logged_in"}, 503
+        display_name = self.reader.resolve_display_name(conv_id)
+        result = self.throttler.enqueue({"conv_id": conv_id,
+                                         "display_name": display_name,
+                                         "voice": voice, "text": "", "verify": False})
+        return result, (200 if result.get("ok") else 422)
+
     def do_POST(self):
         path_name = urlparse(self.path).path
-        if path_name not in ("/send", "/send-image"):
+        if path_name not in ("/send", "/send-image", "/send-voice"):
             self._json(404, {"ok": False, "reason": "not_found"})
             return
         try:
@@ -248,15 +268,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             # /send-image：图片文件发送成功即删（桥侧临时文件，单一份在 memory
             # 白名单根或临时目录）——失败保留供排障/重试。
-            payload, code = (self.driver.send_image(body) if path_name == "/send-image"
-                             else self.driver.send(body))
-            if path_name == "/send-image" and payload.get("ok"):
-                try:
-                    img = str(body.get("image") or "")
-                    if img and os.path.isfile(img):
-                        os.remove(img)
-                except Exception:
-                    pass
+            # /send-voice：wav 是 memory 资产唯一份，成功**不删**。
+            if path_name == "/send-image":
+                payload, code = self.driver.send_image(body)
+                if payload.get("ok"):
+                    try:
+                        img = str(body.get("image") or "")
+                        if img and os.path.isfile(img):
+                            os.remove(img)
+                    except Exception:
+                        pass
+            elif path_name == "/send-voice":
+                payload, code = self.driver.send_voice(body)
+            else:
+                payload, code = self.driver.send(body)
         except Exception as e:
             # 2026-11-28 兜底：与 do_GET 同口径（异常落盘 + 500）
             from wxread import _err

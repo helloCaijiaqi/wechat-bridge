@@ -152,15 +152,16 @@ await test('批次文本合并：群聊或多人时带 [senderName] 前缀', () 
 });
 
 // ── 清单 ─────────────────────────────────────────────────────────────────────
-await test('wx manifest：结构合法、platform=wx、六动作（发送四+读取两）', () => {
+await test('wx manifest：结构合法、platform=wx、七动作（发送五+读取两）', () => {
   const { manifest, error } = loadActionsManifest({ logger: () => {} });
   assert.ok(manifest, `清单可加载: ${error}`);
   const verdict = validateActionsManifest(manifest);
   assert.deepEqual(verdict.errors, [], `清单校验错误: ${verdict.errors?.join('; ')}`);
   assert.equal(manifest.platform, 'wx');
   const types = manifest.actions.map((a) => a.type).sort();
-  // 2026-11-28 读取工具（get_recent/get_unread）+ 图片发送（send_image）对齐 qq
-  assert.deepEqual(types, ['get_recent', 'get_unread', 'reply', 'send_image', 'send_message', 'send_text']);
+  // 2026-11-28 读取工具（get_recent/get_unread）+ 图片/语音发送（send_image/
+  // send_voice）对齐 qq 媒体管道
+  assert.deepEqual(types, ['get_recent', 'get_unread', 'reply', 'send_image', 'send_message', 'send_text', 'send_voice']);
 });
 
 // ── 动作分发（验签/幂等/执行） ────────────────────────────────────────────────
@@ -351,6 +352,53 @@ await test('send_image handler：fileRef 白名单校验 + url/base64 落临时�
     assert.equal(r4.ok, false);
     assert.match(r4.error.message, /扩展名/);
     await fsp.unlink(txtPath).catch(() => {});
+  } finally {
+    server.close();
+  }
+});
+
+await test('send_voice handler：fileRef 白名单校验 + wav 扩展名 + 驱动透传（假驱动）', async () => {
+  const fsp = await import('node:fs/promises');
+  const pathMod = await import('node:path');
+  const voiceCalls = [];
+  const server = http.createServer((req, res) => {
+    const endpoint = req.url || '';
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      if (endpoint === '/send-voice') voiceCalls.push(JSON.parse(raw || '{}'));
+      const out = JSON.stringify({ ok: true, channel: 'uia', verified: false });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(out) });
+      res.end(out);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const wx = createWxActionHandlers({ driverUrl: `http://127.0.0.1:${port}`, logger: () => {} });
+  try {
+    // ① 白名单外路径拒绝（E_BAD_REQUEST），不触达驱动
+    const r1 = await wx.handlers.send_voice({ conversationId: 'wxid_x', kind: 'private', payload: { voice: 'C:/Windows/evil.wav' } });
+    assert.equal(r1.ok, false);
+    assert.equal(r1.error.code, 'E_BAD_REQUEST');
+    assert.match(r1.error.message, /白名单/);
+    assert.equal(voiceCalls.length, 0);
+    // ② 非 wav 扩展名拒绝
+    const root = pathMod.resolve('c:/memory-mcp/state/data/media');
+    await fsp.mkdir(root, { recursive: true }).catch(() => {});
+    const mp3 = pathMod.join(root, `test-${Date.now()}.mp3`);
+    await fsp.writeFile(mp3, Buffer.alloc(4));
+    const r2 = await wx.handlers.send_voice({ conversationId: 'wxid_x', kind: 'private', payload: { voice: mp3 } });
+    assert.equal(r2.ok, false);
+    assert.match(r2.error.message, /wav/);
+    await fsp.unlink(mp3).catch(() => {});
+    // ③ 白名单内 wav → 透传驱动 /send-voice（绝对路径传递）
+    const wavPath = pathMod.join(root, `test-${Date.now()}.wav`);
+    await fsp.writeFile(wavPath, Buffer.alloc(44));
+    const r3 = await wx.handlers.send_voice({ conversationId: 'wxid_x', kind: 'private', payload: { voice: wavPath } });
+    assert.equal(r3.ok, true, `白名单内应发送成功: ${JSON.stringify(r3).slice(0, 160)}`);
+    assert.equal(voiceCalls.at(-1).voice, wavPath);
+    assert.equal(voiceCalls.at(-1).convId, 'wxid_x');
+    await fsp.unlink(wavPath).catch(() => {});
   } finally {
     server.close();
   }

@@ -112,6 +112,22 @@ export function createWxActionHandlers({
     return { ok: true, detail: body };
   }
 
+  /** 驱动语音发送：voice 本地路径 → POST /send-voice。wav 是 memory 资产
+   *  唯一份（白名单内直引，驱动不删文件）。VB-Cable 未装时驱动显式失败。 */
+  async function driverSendVoice({ conversationId, kind, voicePath }) {
+    const convKind = kind === 'group' ? 'group' : 'private';
+    const res = await http.post('/send-voice', { convId: conversationId, convKind, voice: voicePath });
+    if (!res.ok) {
+      const reason = res.body?.reason || res.error || `HTTP ${res.status}`;
+      return { ok: false, error: { code: res.status === 429 ? 'E_RATE_LIMITED' : 'E_PLATFORM', message: String(reason) } };
+    }
+    const body = res.body ?? {};
+    if (body.ok === false) {
+      return { ok: false, error: { code: 'E_PLATFORM', message: String(body.reason || 'send_voice failed') } };
+    }
+    return { ok: true, detail: body };
+  }
+
   /** 驱动只读查询（AI 读取工具的数据源，语义对齐 qq get_recent/get_unread）：
    *  GET /recent|/unread?user=<convId>&limit=N → {ok, messages:[...]}。
    *  只读不推进水位；驱动不可达返回 E_PLATFORM。 */
@@ -174,6 +190,23 @@ export function createWxActionHandlers({
           try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* 非致命 */ }
         }
       }
+    },
+    send_voice: async ({ conversationId, kind, payload }) => {
+      // gateway convertSend voice 分支只投本地绝对路径（memory 合成产物）；
+      // 白名单校验同 send_image fileRef（AI 只能发记忆层持有的媒体）。
+      const raw = String(payload?.voice ?? payload?.fileRef ?? '').trim();
+      if (!raw) return { ok: false, error: { code: 'E_BAD_REQUEST', message: 'voice 路径必填' } };
+      let resolved;
+      try { resolved = path.resolve(raw); } catch { return { ok: false, error: { code: 'E_BAD_REQUEST', message: 'bad voice path' } }; }
+      const roots = getAppConfig().mediaFileRoots ?? [];
+      const inRoot = roots.some((root) => {
+        const r = path.resolve(root);
+        return resolved === r || resolved.startsWith(r + path.sep);
+      });
+      if (!inRoot) return { ok: false, error: { code: 'E_BAD_REQUEST', message: `voice 越界（不在白名单媒体目录内）: ${resolved}` } };
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return { ok: false, error: { code: 'E_BAD_REQUEST', message: 'voice 文件不存在' } };
+      if (!/\.wav$/i.test(resolved)) return { ok: false, error: { code: 'E_BAD_REQUEST', message: 'voice 仅支持 wav（memory 语音合成产物）' } };
+      return driverSendVoice({ conversationId, kind, voicePath: resolved });
     },
   };
 
