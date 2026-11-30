@@ -12,14 +12,26 @@
   "actions": [
     {
       "type": "send_text",
-      "summary": "发送纯文本（回合文本自动投递走这里）",
+      "summary": "发送纯文本（回合文本自动投递走这里；key=跨会话目标 `group:xxx@chatroom` 或 `private:wxid`——在白名单会话内被要求给别的会话发消息时用，目标用 list_contacts 查）",
       "kind": "write",
       "wired": true,
       "payloadSchema": {
         "type": "object",
-        "required": ["text"],
+        "required": [
+          "text"
+        ],
         "properties": {
-          "text": { "type": "string", "minLength": 1, "maxLength": 4000 }
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "跨会话目标（group:群id / private:wxid），不传=当前会话；目标必须在会话白名单内"
+          }
         }
       }
     },
@@ -30,35 +42,66 @@
       "wired": true,
       "payloadSchema": {
         "type": "object",
-        "required": ["text"],
+        "required": [
+          "text"
+        ],
         "properties": {
-          "text": { "type": "string", "minLength": 1, "maxLength": 4000 },
-          "messageId": { "type": "string", "description": "被回复消息 id（仅语义标注，不产生真引用）" }
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          },
+          "messageId": {
+            "type": "string",
+            "description": "被回复消息 id（仅语义标注，不产生真引用）"
+          }
         }
       }
     },
     {
       "type": "send_message",
-      "summary": "发送消息主通道（文本；网关 turn 文本缺省路由）",
+      "summary": "发送消息主通道（文本；网关 turn 文本缺省路由；key=跨会话目标，配合 list_contacts 解析）",
       "kind": "write",
       "wired": true,
       "payloadSchema": {
         "type": "object",
-        "required": ["text"],
+        "required": [
+          "text"
+        ],
         "properties": {
-          "text": { "type": "string", "minLength": 1, "maxLength": 4000 }
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "跨会话目标（group:群id / private:wxid），不传=当前会话；目标必须在会话白名单内"
+          }
         }
       }
     },
     {
       "type": "get_recent",
-      "summary": "读取当前会话最近消息（时间正序，含他人与自己的发言；limit≤100）",
+      "summary": "读取当前会话最近消息（时间正序，含他人与自己的发言；limit≤100 深拉回看更早对话；mine=true 只看自己的发言——确认是否已回话/接续自己先前话题）",
       "kind": "read",
       "wired": true,
       "payloadSchema": {
         "type": "object",
         "properties": {
-          "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          },
+          "mine": {
+            "type": "boolean",
+            "default": false,
+            "description": "true=只看自己的发言（等价 qq get_my_recent）"
+          }
         }
       }
     },
@@ -70,8 +113,49 @@
       "payloadSchema": {
         "type": "object",
         "properties": {
-          "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 }
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 50
+          }
         }
+      }
+    },
+    {
+      "type": "get_group_members",
+      "summary": "读取当前群聊的成员列表（displayName 群昵称/备注优先；isOwner 群主标记；isBot 标记自己；仅群聊可用）",
+      "kind": "read",
+      "wired": true,
+      "payloadSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "type": "list_contacts",
+      "summary": "检索联系人/群聊（q=关键词模糊匹配昵称/备注/群名，可空=全部）——跨会话发送前用它把「昵称/群名」解析成 convId，再拼 key 发送；返回含白名单标记。注意：displayName 可能比用户口令短（口令「XX群」↔ 群名「XX」），发送时 key 一律原样用返回值里的 convId 拼，不要拿口令自己拼",
+      "kind": "read",
+      "wired": true,
+      "payloadSchema": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "检索关键词（昵称/备注/群名片段）；空=返回群聊列表"
+          }
+        }
+      }
+    },
+    {
+      "type": "social_state",
+      "summary": "查询当前会话的醒睡状态（潜水/全响应模式、触发器、限频余量、下一次唤醒、沉睡前观察进度）——set_wake 前先看这里",
+      "kind": "read",
+      "wired": true,
+      "payloadSchema": {
+        "type": "object",
+        "properties": {}
       }
     },
     {
@@ -82,10 +166,26 @@
       "payloadSchema": {
         "type": "object",
         "properties": {
-          "fileRef": { "type": "string", "maxLength": 1024, "description": "本地图片路径（限白名单媒体目录）" },
-          "url": { "type": "string", "maxLength": 2048, "description": "https 图片地址" },
-          "base64": { "type": "string", "maxLength": 10485760, "description": "图片 base64 内容（≤7MB 解码后）" },
-          "caption": { "type": "string", "maxLength": 300, "description": "随图配文（独立文本消息发送）" }
+          "fileRef": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "本地图片路径（限白名单媒体目录）"
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 2048,
+            "description": "https 图片地址"
+          },
+          "base64": {
+            "type": "string",
+            "maxLength": 10485760,
+            "description": "图片 base64 内容（≤7MB 解码后）"
+          },
+          "caption": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "随图配文（独立文本消息发送）"
+          }
         }
       }
     },
@@ -97,9 +197,55 @@
       "payloadSchema": {
         "type": "object",
         "properties": {
-          "voice": { "type": "string", "maxLength": 1024, "description": "本地 wav 路径（限白名单媒体目录，通常为 memory 语音合成产物）" }
+          "voice": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "本地 wav 路径（限白名单媒体目录，通常为 memory 语音合成产物）"
+          }
         },
-        "required": ["voice"]
+        "required": [
+          "voice"
+        ]
+      }
+    },
+    {
+      "type": "wait",
+      "summary": "登记等待新消息：立即返回「已登记」，新消息到达后以唤醒事件回推（无需阻塞轮询）；等待完成 = 一次沉睡前观察，之后可直接设置潜水",
+      "kind": "read",
+      "wired": true,
+      "payloadSchema": {
+        "type": "object",
+        "properties": {
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "messages",
+              "reply"
+            ]
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 600000
+          }
+        }
+      }
+    },
+    {
+      "type": "set_wake",
+      "summary": "设置唤醒配置（敏感：网关需显式允许）——自主潜水/唤醒/调触发器/设下一次唤醒时间；无限期潜水必须保留至少一个触发条件",
+      "kind": "sensitive",
+      "wired": true,
+      "payloadSchema": {
+        "type": "object",
+        "required": [
+          "config"
+        ],
+        "properties": {
+          "config": {
+            "type": "object"
+          }
+        }
       }
     }
   ]

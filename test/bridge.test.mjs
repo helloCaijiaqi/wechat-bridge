@@ -152,7 +152,7 @@ await test('批次文本合并：群聊或多人时带 [senderName] 前缀', () 
 });
 
 // ── 清单 ─────────────────────────────────────────────────────────────────────
-await test('wx manifest：结构合法、platform=wx、七动作（发送五+读取两）', () => {
+await test('wx manifest：结构合法、platform=wx、十二动作（发送五+读取五+唤醒二）', () => {
   const { manifest, error } = loadActionsManifest({ logger: () => {} });
   assert.ok(manifest, `清单可加载: ${error}`);
   const verdict = validateActionsManifest(manifest);
@@ -160,8 +160,11 @@ await test('wx manifest：结构合法、platform=wx、七动作（发送五+读
   assert.equal(manifest.platform, 'wx');
   const types = manifest.actions.map((a) => a.type).sort();
   // 2026-11-28 读取工具（get_recent/get_unread）+ 图片/语音发送（send_image/
-  // send_voice）对齐 qq 媒体管道
-  assert.deepEqual(types, ['get_recent', 'get_unread', 'reply', 'send_image', 'send_message', 'send_text', 'send_voice']);
+  // send_voice）对齐 qq 媒体管道；2026-11-29 唤醒控制（wait/set_wake）socialV2
+  // 同构——判定权威在桥接侧，本体 chat/wake.js；同日读取扩展
+  // （get_group_members 群成员视野 + social_state 醒睡状态，语义对齐 qq）；
+  // 同日跨会话目标解析（list_contacts：昵称/群名→key，发送 schema 加 key）
+  assert.deepEqual(types, ['get_group_members', 'get_recent', 'get_unread', 'list_contacts', 'reply', 'send_image', 'send_message', 'send_text', 'send_voice', 'set_wake', 'social_state', 'wait']);
 });
 
 // ── 动作分发（验签/幂等/执行） ────────────────────────────────────────────────
@@ -269,12 +272,14 @@ await test('读取工具：get_recent/get_unread handler 走驱动查询（假�
   try {
     const recent = await wx.handlers.get_recent({ conversationId: 'wxid_x', payload: { limit: 20 } });
     assert.equal(recent.ok, true);
-    assert.equal(recent.detail.count, 2);
-    assert.equal(recent.detail.messages[0].text, '早');
+    // 数据键协议契约：读类数据必须装 data（receiptSchema/toolResultSchema 只认 data，
+    // 自造键会被回执组装静默丢弃——2026-11-30 detail 键违约教训）。
+    assert.equal(recent.data.count, 2);
+    assert.equal(recent.data.messages[0].text, '早');
     const unread = await wx.handlers.get_unread({ conversationId: 'wxid_x', payload: {} });
     assert.equal(unread.ok, true);
-    assert.equal(unread.detail.sinceSeq, 200);
-    assert.equal(unread.detail.messages.length, 1);
+    assert.equal(unread.data.sinceSeq, 200);
+    assert.equal(unread.data.messages.length, 1);
     // enabledOf：清单 wired+handler 存在 → 可用
     assert.equal(wx.enabledOf({ type: 'get_recent', wired: true }), true);
     assert.equal(wx.enabledOf({ type: 'get_unread', wired: true }), true);
@@ -320,11 +325,15 @@ await test('send_image handler：fileRef 白名单校验 + url/base64 落临时�
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const wx = createWxActionHandlers({ driverUrl: `http://127.0.0.1:${port}`, logger: () => {} });
+  // 会话白名单二闸（2026-11-29 对齐 qq）：测试会话 wxid_x 注入 allowPrivate，
+  // 结束时还原原配置（saveAppConfig 同步内存+落盘，loadAppConfig 以磁盘为事实源）
+  const savedConfig = { ...getAppConfig() };
+  saveAppConfig({ allowPrivate: [...(savedConfig.allowPrivate ?? []), 'wxid_x'] });
   try {
-    // ① 白名单外 fileRef 拒绝（E_BAD_REQUEST），不触达驱动
+    // ① 白名单外 fileRef 拒绝（E_SCHEMA，协议内码——见 action-handlers 错误码纪律），不触达驱动
     const r1 = await wx.handlers.send_image({ conversationId: 'wxid_x', kind: 'private', payload: { fileRef: 'C:/Windows/notepad.exe' } });
     assert.equal(r1.ok, false);
-    assert.equal(r1.error.code, 'E_BAD_REQUEST');
+    assert.equal(r1.error.code, 'E_SCHEMA');
     assert.match(r1.error.message, /白名单/);
     assert.equal(sendImageCalls.length, 0);
     // ② 白名单内临时 png → 触达驱动、图片路径传递
@@ -353,7 +362,42 @@ await test('send_image handler：fileRef 白名单校验 + url/base64 落临时�
     assert.match(r4.error.message, /扩展名/);
     await fsp.unlink(txtPath).catch(() => {});
   } finally {
+    saveAppConfig({ allowPrivate: savedConfig.allowPrivate ?? [] });
     server.close();
+  }
+});
+
+await test('发送侧白名单二闸：allow 外会话 send_message 拒绝（E_FORBIDDEN），deny 优先、allowAllWhenEmpty 语义', async () => {
+  const saved = { ...getAppConfig() };
+  // fail-closed：空 allow 名单 + allowAllWhenEmpty=false → 一律拒绝
+  saveAppConfig({ allowPrivate: [], allowGroup: [], allowAllWhenEmpty: false });
+  const wx = createWxActionHandlers({ driverUrl: 'http://127.0.0.1:1', logger: () => {} });
+  try {
+    const r1 = await wx.handlers.send_message({ conversationId: 'wxid_stranger', kind: 'private', payload: { text: 'hi' } });
+    assert.equal(r1.ok, false);
+    assert.equal(r1.error.code, 'E_FORBIDDEN');
+    assert.match(r1.error.message, /白名单/);
+    // deny 优先：deny 命中即使 allow 命中也拒
+    saveAppConfig({ allowPrivate: ['wxid_a'], denyPrivate: ['wxid_a'] });
+    const r2 = await wx.handlers.send_message({ conversationId: 'wxid_a', kind: 'private', payload: { text: 'hi' } });
+    assert.equal(r2.ok, false);
+    assert.equal(r2.error.code, 'E_FORBIDDEN');
+    // allow 内放行（驱动不可达 → E_PLATFORM，证明已通过会话闸进入驱动层）
+    saveAppConfig({ allowPrivate: ['wxid_a'], denyPrivate: [] });
+    const r3 = await wx.handlers.send_message({ conversationId: 'wxid_a', kind: 'private', payload: { text: 'hi' } });
+    assert.equal(r3.ok, false);
+    assert.equal(r3.error.code, 'E_PLATFORM', '会话闸放行后应到驱动层（连接拒绝）');
+    // 群：空 allow + allowAllWhenEmpty=true → 全放行
+    saveAppConfig({ allowGroup: [], allowAllWhenEmpty: true });
+    const r4 = await wx.handlers.send_message({ conversationId: 'room@chatroom', kind: 'group', payload: { text: 'hi' } });
+    assert.equal(r4.ok, false);
+    assert.equal(r4.error.code, 'E_PLATFORM', 'allowAllWhenEmpty=true 放行群会话');
+  } finally {
+    saveAppConfig({
+      allowPrivate: saved.allowPrivate ?? [], allowGroup: saved.allowGroup ?? [],
+      denyPrivate: saved.denyPrivate ?? [], denyGroup: saved.denyGroup ?? [],
+      allowAllWhenEmpty: saved.allowAllWhenEmpty === true,
+    });
   }
 });
 
@@ -375,11 +419,14 @@ await test('send_voice handler：fileRef 白名单校验 + wav 扩展名 + 驱�
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const wx = createWxActionHandlers({ driverUrl: `http://127.0.0.1:${port}`, logger: () => {} });
+  // 会话白名单二闸（2026-11-29 对齐 qq）：测试会话 wxid_x 注入 allowPrivate，结束还原
+  const savedVoiceConfig = { ...getAppConfig() };
+  saveAppConfig({ allowPrivate: [...(savedVoiceConfig.allowPrivate ?? []), 'wxid_x'] });
   try {
-    // ① 白名单外路径拒绝（E_BAD_REQUEST），不触达驱动
+    // ① 白名单外路径拒绝（E_SCHEMA，协议内码），不触达驱动
     const r1 = await wx.handlers.send_voice({ conversationId: 'wxid_x', kind: 'private', payload: { voice: 'C:/Windows/evil.wav' } });
     assert.equal(r1.ok, false);
-    assert.equal(r1.error.code, 'E_BAD_REQUEST');
+    assert.equal(r1.error.code, 'E_SCHEMA');
     assert.match(r1.error.message, /白名单/);
     assert.equal(voiceCalls.length, 0);
     // ② 非 wav 扩展名拒绝
@@ -400,6 +447,7 @@ await test('send_voice handler：fileRef 白名单校验 + wav 扩展名 + 驱�
     assert.equal(voiceCalls.at(-1).convId, 'wxid_x');
     await fsp.unlink(wavPath).catch(() => {});
   } finally {
+    saveAppConfig({ allowPrivate: savedVoiceConfig.allowPrivate ?? [] });
     server.close();
   }
 });

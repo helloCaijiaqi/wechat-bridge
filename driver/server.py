@@ -38,7 +38,7 @@ except AttributeError:
     pass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from wxread import WxReader          # noqa: E402
+from wxread import WxReader, _err       # noqa: E402
 from wxsend import SendThrottler     # noqa: E402
 
 
@@ -83,6 +83,7 @@ class Driver:
             "wxLogin": wx_login,
             "uiaReady": wx_login and wins > 0,
             "botWxid": bot_wxid,
+            "requireAt": bool(self.reader.require_at),
             "watermark": self.reader.watermark_summary(),
             "sendPending": self.throttler.pending(),
             "uptimeS": int(time.time()) - self.started_at,
@@ -229,6 +230,98 @@ class Handler(BaseHTTPRequestHandler):
                     payload["sinceSeq"] = int(self.driver.reader._watermark.get(user) or 0)
                 self._json(200, payload)
                 return
+            if u.path == "/contacts":
+                # 2026-11-29 跨会话目标解析（chat_wx_list_contacts 的桥→驱动数据源）：
+                # AI 在白名单会话内被要求「给某群/某人发消息」时，先把昵称/群名解析成
+                # convId 再拼 key 发送。返回 convId（发送场景必须持有会话标识——与
+                # /members 的「名单场景裁剪 wxid」不同，这里的语义就是「拿到发送目标」）。
+                # allowed 由桥侧白名单复核（这里只做 keyword 检索，不做白名单裁决）。
+                q = parse_qs(u.query)
+                keyword = str((q.get("q") or [""])[0]).strip()
+                db = self.driver.reader.db
+                if db is None:
+                    self._json(200, {"ok": False, "error": {"code": "E_PLATFORM",
+                                                            "message": self.driver.reader.db_error or "db unavailable"}})
+                    return
+                items = []
+                # 群聊：get_groups 全量 → 关键词过滤（群名）。
+                # 双向包含（2026-11-30）：用户口令常比群名多后缀——口令「机器人
+                # 测试群」↔ 群名「机器人测试」，单向 contains 会把正确目标滤掉，
+                # AI 便解析不到（只能硬拼群名 key 被白名单拒）。
+                try:
+                    for g in (db.get_groups() or [])[:200]:
+                        if not isinstance(g, dict):
+                            continue
+                        gid = str(g.get("username") or g.get("group_id") or "")
+                        gname = str(g.get("name") or g.get("nick_name") or g.get("remark") or "").strip()
+                        if not gid.endswith("@chatroom"):
+                            continue
+                        if keyword and keyword not in gname and keyword not in gid \
+                                and not (gname and gname in keyword):
+                            continue
+                        items.append({"kind": "group", "convId": gid,
+                                      "displayName": gname or gid})
+                except Exception as exc:
+                    self._json(200, {"ok": False, "error": {"code": "E_PLATFORM", "message": f"群列表: {str(exc)[:150]}"}})
+                    return
+                # 私聊联系人：search_contact 关键词检索（q 为空跳过——全量联系人太大）
+                if keyword:
+                    try:
+                        for c in (db.search_contact(keyword) or [])[:40]:
+                            if not isinstance(c, dict):
+                                continue
+                            cid = str(c.get("username") or "")
+                            if not cid or cid.endswith("@chatroom") or cid.startswith("gh_"):
+                                continue
+                            display = str(c.get("nick_name") or c.get("remark") or "").strip()
+                            items.append({"kind": "private", "convId": cid,
+                                          "displayName": display or cid})
+                    except Exception as exc:
+                        _err(f"/contacts search_contact 失败: {type(exc).__name__}: {str(exc)[:120]}")
+                self._json(200, {"ok": True, "q": keyword, "count": len(items), "items": items[:60]})
+                return
+            if u.path == "/members":
+                # 2026-11-29 AI 读取工具（chat_wx_get_group_members 的桥→驱动数据源，
+                # 语义对齐 qq chat_qq_get_group_members）：指定群聊成员列表。
+                # 静态读库可轮询；只读不推进水位；回环无鉴权（文件头决策不变）。
+                q = parse_qs(u.query)
+                user = str((q.get("user") or [""])[0])
+                if not user.endswith("@chatroom"):
+                    self._json(400, {"ok": False, "reason": "?user= 需为群 wxid（xxx@chatroom）"})
+                    return
+                db = self.driver.reader.db
+                if db is None:
+                    self._json(200, {"ok": False, "error": {"code": "E_PLATFORM",
+                                                            "message": self.driver.reader.db_error or "db unavailable"}})
+                    return
+                try:
+                    members = db.get_group_members(user) or []
+                except Exception as exc:
+                    self._json(200, {"ok": False, "error": {"code": "E_PLATFORM", "message": str(exc)[:200]}})
+                    return
+                # wxid 不外泄给 AI（安全规则：不透露联系人标识）；displayName 取
+                # 群昵称 > 备注 > wxid 尾段，isOwner/isBot 标记身份（bot 自身对齐
+                # 消息信封 sender.roles=['bot'] 的语义）。
+                try:
+                    bot_wxid = self.driver.reader.bot_username() or ""
+                except Exception:
+                    bot_wxid = ""
+                safe = []
+                for m in members:
+                    if not isinstance(m, dict):
+                        continue
+                    tail = str(m.get("username") or "")
+                    display = str(m.get("nick_name") or m.get("remark") or "").strip()
+                    if not display:
+                        display = f"user-{tail[-6:]}" if tail else "unknown"
+                    safe.append({
+                        "displayName": display,
+                        "isOwner": m.get("is_owner") is True,
+                        "isBot": bool(tail) and tail == bot_wxid,
+                    })
+                safe.sort(key=lambda x: (not x["isOwner"], x["displayName"]))
+                self._json(200, {"ok": True, "user": user, "count": len(safe), "members": safe})
+                return
             if u.path == "/messages":
                 q = parse_qs(u.query)
                 limit = min(int((q.get("limit") or ["200"])[0] or 200), 200)
@@ -303,7 +396,8 @@ def main() -> int:
                     default=os.environ.get("WX_GROUP_WHITELIST") or "",
                     help="逗号分隔群 id 白名单；空=全放行（P1 开发口径）")
     ap.add_argument("--require-at", action="store_true",
-                    default=(os.environ.get("WX_REQUIRE_AT") or "on").lower() not in ("off", "0", "false"))
+                    default=(os.environ.get("WX_REQUIRE_AT") or "on").strip().lower()
+        not in ("off", "0", "false"))
     args = ap.parse_args()
 
     whitelist = [w.strip() for w in args.group_whitelist.split(",") if w.strip()]

@@ -40,6 +40,27 @@ export const APP_CONFIG_DEFAULTS = {
   // fileRef 必须落在这些根之内（对齐 memory-mcp mediaDir——AI 只能发记忆层
   // 持有的媒体）。绝对路径比较。
   mediaFileRoots: ['c:/memory-mcp/state/data/media'],
+  // 唤醒引擎（2026-11-29 socialV2 同构移植，判定权威在桥接侧——qq 同构）：
+  // 限频（超限延后重试不丢弃）、沉睡前观察闸门、nameMention/question 词表。
+  // 出厂触发器（diving + atMention/nameMention/question + probability 0.05）
+  // 见 chat/wake.js defaultWakeConfig——对齐 qq defaultWakeConfigV2。
+  wake: {
+    maxWakePerMinute: 1,
+    maxWakePerHour: 12,
+    preSleepWaitEnabled: true,
+    preSleepWaitMs: 300000,
+    // nameMention 匹配名（@场景由 driver atMe 覆盖；这里管「文本提到名字没@」）。
+    // 出厂非空（2026-11-29 别名唤醒修复）：qq 的 nameMention 用协议侧 selfNickname
+    // 运行时自动生效——群里叫「小鲸鱼」就醒；微信协议拿不到昵称列表，出厂为空
+    // 数组导致 nameMention 恒不命中（实测「大肥鱼」叫不醒）。按当前 bot 昵称
+    // 出厂，config.json wake.botNames 可覆盖。
+    botNames: ['DS_肥鱼bot', '肥鱼bot', '大肥鱼', '肥鱼'],
+    // question 判定的 AI 指称词表（空 = wake.js 内置默认，含小鲸鱼/DeepSeek 等）
+    aiMentionWords: [],
+    // keywords 触发词表（出厂值随 defaultWakeConfig 进引擎；set_wake 可改）
+    recommendedKeywords: [],
+    recommendedProbability: 0.05,
+  },
 };
 
 let current = null;
@@ -73,6 +94,21 @@ function normalize(raw) {
       try { return path.resolve(s); } catch { return s; }
     });
     if (cfg.mediaFileRoots.length === 0) cfg.mediaFileRoots = ['c:/memory-mcp/state/data/media'];
+    // wake 段（部分覆盖：未配字段用默认值）
+    const rawWake = raw.wake && typeof raw.wake === 'object' ? raw.wake : {};
+    cfg.wake = { ...APP_CONFIG_DEFAULTS.wake };
+    const num = (v, min, max, fallback) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+    };
+    cfg.wake.maxWakePerMinute = num(rawWake.maxWakePerMinute, 0, 60, 1);
+    cfg.wake.maxWakePerHour = num(rawWake.maxWakePerHour, 0, 200, 12);
+    cfg.wake.preSleepWaitEnabled = rawWake.preSleepWaitEnabled !== false;
+    cfg.wake.preSleepWaitMs = num(rawWake.preSleepWaitMs, 0, 3600000, 300000);
+    cfg.wake.botNames = idList(rawWake.botNames);
+    cfg.wake.aiMentionWords = idList(rawWake.aiMentionWords);
+    cfg.wake.recommendedKeywords = idList(rawWake.recommendedKeywords);
+    cfg.wake.recommendedProbability = num(rawWake.recommendedProbability, 0, 1, 0.05);
   }
   return cfg;
 }

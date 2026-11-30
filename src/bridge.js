@@ -25,6 +25,7 @@ import { loadActionsManifest } from './gateway/actions-manifest.mjs';
 import { createWxActionHandlers } from './gateway/action-handlers.mjs';
 import { toInboundEnvelope } from './chat/sanitize.js';
 import { mergeBatchText as batchMergeText } from './chat/batch.js';
+import { createWakeEngine, defaultWakeConfig } from './chat/wake.js';
 import { loadAppConfig, getAppConfig, onAppConfigChange, isConversationAllowed } from './app-config.mjs';
 import { startConsoleServer } from './console.mjs';
 
@@ -97,6 +98,92 @@ createGatewayWatcher({
   },
 });
 
+// ── 唤醒引擎（socialV2 同构移植，2026-11-29）─────────────────────────────────
+// 判定权威在桥接侧（qq 同构）：8 触发器判定 + 限频（延后重试不丢弃）+ 沉睡前
+// 观察闸门 + sleepUntil 定时唤醒 + wait 登记，全部在 chat/wake.js。gateway
+// mailbox 只镜像配置（控制台观察用），不做判定。判定失败的群消息不上行——
+// driver 侧 require_at=off（群消息全上行到桥，桥过滤后投递）。
+// 快照来源：driver /recent（与消息上行同源的会话窗口）。
+async function driverRecent(convId, limit = 20) {
+  const url = `${DRIVER_URL}/recent?conversationId=${encodeURIComponent(convId)}&limit=${limit}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return { messages: [] };
+    return await res.json();
+  } catch {
+    return { messages: [] };
+  }
+}
+
+const wakeEngine = createWakeEngine({
+  config: () => getAppConfig(),
+  logger: log,
+  isAllowed: (kind, convId) => isConversationAllowed(kind, String(convId ?? '')),
+  deliverMessage: async (msg, { wakeReason }) => {
+    const result = await performDeliver(msg, `wake(${wakeReason})`);
+    return result?.ok === false
+      ? { ok: false, error: String(result?.error ?? 'unknown') }
+      : { ok: true, turnId: result?.turnId };
+  },
+  // 合成事件（proactive 定时唤醒 / wait 回推）——qq deliverViaGateway 同款信封：
+  // kind=event + wake 标记 + snapshot，prompt 由网关 syntheticEventPrompt 合成。
+  deliverEvent: async (convKey, { kind, status, reason }) => {
+    const sep = convKey.indexOf(':');
+    const convKind = sep > 0 ? convKey.slice(0, sep) : 'private';
+    const convId = sep > 0 ? convKey.slice(sep + 1) : convKey;
+    const recent = await driverRecent(convId, 20);
+    const snapshot = (Array.isArray(recent.messages) ? recent.messages : [])
+      .filter((m) => String(m?.text ?? '').trim())
+      .slice(-20)
+      .map((m) => ({
+        at: new Date(Number(m.ts) || Date.now()).toTimeString().slice(0, 5),
+        sender: String(m.senderName ?? m.senderId ?? '').slice(0, 64),
+        text: String(m.text ?? '').slice(0, 2000),
+        ...(m.senderId ? { userId: String(m.senderId) } : {}),
+      }));
+    const envelope = {
+      v: 1,
+      platform: cfg.platform,
+      adapterId: cfg.adapterId,
+      traceId: `wake-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      receivedAt: Date.now(),
+      conversation: { kind: convKind, id: String(convId) },
+      // 合成消息：唤醒是定时/登记产物，没有单一平台消息 id；网关按此 id 幂等。
+      message: {
+        id: `${kind === 'wait' ? 'wait' : 'wake'}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        sender: { id: '0', name: kind === 'wait' ? 'wait-scheduler' : 'wake-scheduler', roles: ['bot'] },
+        text: `（${kind === 'wait' ? '等待回推' : status === 'timeout' ? '等待超时唤醒' : '主动唤醒'}：${reason}，正文由网关按快照合成）`,
+      },
+      kind: 'event',
+      wake: { kind, ...(status ? { status } : {}) },
+      ...(snapshot.length ? { snapshot } : {}),
+    };
+    const result = await client.inbound(envelope);
+    if (!result?.ok) return { ok: false, error: String(result?.error ?? 'unknown') };
+    log(`已投递网关 turn ${result.turnId ?? '?'} (${convKey}) [${kind}${status ? '/' + status : ''}]`);
+    return { ok: true, turnId: result.turnId };
+  },
+  mirror: (convKey, wakeConfig, { source }) => {
+    const sep = convKey.indexOf(':');
+    const convKind = sep > 0 ? convKey.slice(0, sep) : 'private';
+    const convId = sep > 0 ? convKey.slice(sep + 1) : convKey;
+    client.stateUpdate({
+      action: 'set_wake_config',
+      sessionKey: `wx:${cfg.adapterId}:${convKind}:${convId}`,
+      wakeConfig,
+      confirmedBy: wakeConfig.confirmedBy,
+      source: source ?? 'adapter',
+    }).then((r) => {
+      if (!r?.ok) log(`wakeConfig 镜像失败: ${convKey} ${r?.error ?? 'unknown'}`);
+    }).catch((e) => log(`wakeConfig 镜像异常: ${convKey} ${e?.message ?? e}`));
+  },
+});
+
+// 引擎实例延迟注入动作面（wxActions 创建早于引擎——client 依赖）
+wxActions.setWakeEngine(wakeEngine);
+
 // ── /v1/actions HTTP server（HTTP 下行通道，与 WS 帧并存） ────────────────────
 const actionsServer = http.createServer((req, res) => {
   const json = (code, payload) => {
@@ -165,10 +252,10 @@ async function driverMessages() {
 }
 
 // ── 会话唤醒策略（wx 平台知识）───────────────────────────────────────────────
-// gateway 出厂默认 = 潜水（anyMessage:false）——消息会落盘但不触发 turn。
-// 微信语义是「私聊全响应」；群消息只有 @ 我才上行（驱动侧过滤），也等同全响应。
-// 故每个新会话首条消息上行前，向网关声明本平台的唤醒策略（幂等：进程内去重，
-// 模型侧后续 set_wake 调整以模型为准——bridge 只兜底「新会话没人管」的空白）。
+// 判定权威已迁桥接侧唤醒引擎（chat/wake.js，qq 同构）——这里只把引擎出厂配置
+// 镜像到 gateway mailbox（控制台观察用，gateway 不做判定）。出厂 = qq 同款
+// 真潜水：diving + atMention/nameMention/question + probability 掷骰；私聊
+// 引擎恒触发（evaluateWakeTrigger private 短路）。
 const WAKE_DECLARED = new Set();
 
 function ensureWakeConfig(envelope) {
@@ -178,19 +265,14 @@ function ensureWakeConfig(envelope) {
   client.stateUpdate({
     action: 'set_wake_config',
     sessionKey,
-    wakeConfig: {
-      mode: 'diving',
-      infinite: true,
-      triggers: { anyMessage: true, atMention: true, nameMention: true, question: true, poke: false },
-    },
-    confirmedBy: 'set_wake_config',
+    wakeConfig: defaultWakeConfig(getAppConfig().wake),
+    confirmedBy: 'default',
     source: 'adapter',
-    reason: 'wx 平台出厂策略：私聊/群@全响应（群消息驱动侧只上行 @我 的）',
+    reason: 'wx 平台出厂策略（socialV2 同构）：私聊全响应；群按触发器判定（@/名字/关键词/提问/概率）',
   }).then((r) => {
     if (!r?.ok) WAKE_DECLARED.delete(sessionKey);
     // gateway state off 是配置态而非故障：每条消息重试必然再失败，静默跳过
-    // 防刷屏（2026-11-28 实测噪音源；实际 error 文本为「gateway state is off」
-    // 不带 E_DISABLED 前缀，按文本匹配）；state 开启后下轮自然声明成功。
+    // 防刷屏（2026-11-28 实测噪音源）；state 开启后下轮自然声明成功。
     const disabled = String(r?.error ?? '').includes('state is off');
     if (!disabled) log(`wake config ${r?.ok ? '已声明' : `声明失败: ${r?.error ?? 'unknown'}`}: ${sessionKey}`);
   }).catch((error) => {
@@ -216,43 +298,86 @@ function deliverBatch(msgs) {
   const last = msgs[msgs.length - 1];
   const kind = last?.convKind === 'group' ? 'group' : 'private';
   const convKey = `${kind}:${String(last?.convId ?? '')}`;
-  const envelope = toInboundEnvelope(last, { adapterId: cfg.adapterId });
-  if (msgs.length > 1) {
-    envelope.message.text = mergeBatchText(msgs, kind);
-    envelope.message.id = String(last?.id ?? envelope.message.id);
+  // 批次媒体聚合（2026-11-29 图片识图事故修复）：toInboundEnvelope(last) 只带
+  // 最后一条的 media——图片消息与后续文字落在 8s batch 窗口内合并时，图片的
+  // media 清单被整体丢弃（占位符 id 还在合并文本里），模型照 id 调识图直接
+  // 「媒体资产不存在」。改为按 id 去重聚合批次内全部条目的 media 再组装信封。
+  const lastMedia = Array.isArray(last?.media) ? last.media : [];
+  const seen = new Set(lastMedia.map((m) => m?.id).filter(Boolean));
+  const agg = [...lastMedia];
+  for (const m of msgs.slice(0, -1)) {
+    for (const item of (Array.isArray(m?.media) ? m.media : [])) {
+      if (item?.id && typeof item.id === 'string' && !seen.has(item.id)) {
+        seen.add(item.id);
+        agg.push(item);
+      }
+    }
   }
-  return deliverEnvelope(envelope, `batch(${msgs.length}条)`).then((result) => {
+  const batchMsg = agg.length > lastMedia.length ? { ...last, media: agg } : last;
+
+  // ── 唤醒判定（socialV2 同构，2026-11-29）──────────────────────────────────
+  // 判定发生在批次入口（合并后判定一次：窗口内多条消息不重复掷骰/限频计数）。
+  // 代表消息：text=合并文本（keywords/question/nameMention 看全文）、atMe=窗口内
+  // 任一 @我（合并后单条 atMe 只代表最后一条）、sender 取最后一条。
+  // 判定通过 → 引擎异步回调 performDeliver 真正上行；拒绝 → 丢弃（不上行，
+  // 驱动水位照常推进——消息仍在窗口快照里，AI 视野不缺失）。
+  const candidate = {
+    ...batchMsg,
+    text: msgs.length > 1 ? mergeBatchText(msgs, kind) : String(last?.text ?? ''),
+    atMe: msgs.some((m) => m?.atMe === true),
+  };
+  const verdict = wakeEngine.offer(candidate);
+  if (!verdict.wake && verdict.reason !== 'wait-arrived') {
+    log(`唤醒判定不通过（${verdict.reason ?? '无触发器命中'}），丢弃上行: ${convKey} (${msgs.length}条)`);
+    return Promise.resolve({ ok: true, filtered: true });
+  }
+  // 投递只走引擎一路：判定通过 → 引擎 sendWake（限频记账）→ deliverMessage
+  // 回调 → performDeliver。这里绝不能再 performDeliver——否则同一批次双投
+  //（2026-11-29 实测：atMention 命中时同一 msg id 两条 inbound）。引擎 promise
+  // 即投递结果（含限频延后重试语义）；吞错防 unhandled rejection。
+  if (msgs.length > 1) batchMsg.text = candidate.text;
+  return (verdict.promise ?? Promise.resolve({ ok: true })).catch(() => ({ ok: true }));
+}
+
+/** 真正上行（组信封 + inbound + 日志 + 失败重投）。由唤醒引擎判定通过后回调。 */
+function performDeliver(batchMsg, tag = '') {
+  const kind = batchMsg?.convKind === 'group' ? 'group' : 'private';
+  const convKey = `${kind}:${String(batchMsg?.convId ?? '')}`;
+  const envelope = toInboundEnvelope(batchMsg, { adapterId: cfg.adapterId });
+  // 合并文本（判定层已写进 batchMsg.text）覆盖信封——toInboundEnvelope 只看
+  // 原始单条 text，批次合并文本在这里统一生效。
+  if (typeof batchMsg?.text === 'string' && batchMsg.text && batchMsg.text !== envelope.message.text) {
+    envelope.message.text = batchMsg.text;
+    envelope.message.id = String(batchMsg.id ?? envelope.message.id);
+  }
+  ensureWakeConfig(envelope);
+  return client.inbound(envelope).then((result) => {
+    if (result?.ok) {
+      // window=N 条：窗口链路观测点——持续为无字段说明驱动侧采集失效
+      log(`inbound ok${tag ? `[${tag}]` : ''}: ${kind}:${batchMsg?.convId} msg=${envelope.message.id} `
+        + `window=${Array.isArray(envelope.window) ? `${envelope.window.length}条` : '无'} `
+        + `turn=${result.turnId ?? '-'} deduped=${Boolean(result.deduped)}`);
+    } else if (String(result?.error ?? '').includes('E_SCHEMA')) {
+      // 毒丸消息（契约拒绝，重投也不可能成功）：接受丢失，绝不无限重投。
+      log(`inbound 拒收（毒丸，跳过）: ${envelope.message.id} ${result?.error ?? 'unknown'}`);
+    } else {
+      log(`inbound 失败: ${envelope.message.id} ${result?.error ?? 'unknown'}`);
+    }
     // 网关拒绝/网络失败：整批 2s 后重试（网关按 message.id 幂等，不丢消息；
     // 毒丸 E_SCHEMA 除外——重投不可能成功）
     if (result?.ok === false && !String(result?.error ?? '').includes('E_SCHEMA')
         && !batchBuffers.has(convKey)) {
-      const buf = { msgs, timer: null };
+      const buf = { msgs: [batchMsg], timer: null };
       buf.timer = setTimeout(() => {
         batchBuffers.delete(convKey);
-        deliverBatch(buf.msgs).catch((e) => log(`批次重试异常: ${e?.message ?? e}`));
+        performDeliver(batchMsg, tag).catch((e) => log(`批次重试异常: ${e?.message ?? e}`));
       }, 2_000);
       buf.timer.unref?.();
       batchBuffers.set(convKey, buf);
-      log(`批次整批重新入缓冲（2s 后重试）: ${convKey} (${msgs.length}条)`);
+      log(`上行失败整批重新入缓冲（2s 后重试）: ${convKey}`);
     }
+    return result;
   });
-}
-
-async function deliverEnvelope(envelope, tag = '') {
-  ensureWakeConfig(envelope);
-  const result = await client.inbound(envelope);
-  if (result?.ok) {
-    // window=N 条：窗口链路观测点——持续为无字段说明驱动侧采集失效
-    log(`inbound ok${tag ? `[${tag}]` : ''}: ${envelope.conversation.kind}:${envelope.conversation.id} msg=${envelope.message.id} `
-      + `window=${Array.isArray(envelope.window) ? `${envelope.window.length}条` : '无'} `
-      + `turn=${result.turnId ?? '-'} deduped=${Boolean(result.deduped)}`);
-  } else if (String(result?.error ?? '').includes('E_SCHEMA')) {
-    // 毒丸消息（契约拒绝，重投也不可能成功）：接受丢失，绝不无限重投。
-    log(`inbound 拒收（毒丸，跳过）: ${envelope.message.id} ${result?.error ?? 'unknown'}`);
-  } else {
-    log(`inbound 失败: ${envelope.message.id} ${result?.error ?? 'unknown'}`);
-  }
-  return result;
 }
 
 // ── owner 管理命令（对齐 qq ownerQQ 硬执行语义，2026-11-28）──────────────────
@@ -335,8 +460,13 @@ async function pollOnce() {
     // 不上行、不重投。
     if (!isConversationAllowed(kind, String(msg?.convId ?? ''))) continue;
     if (BATCH_WINDOW_MS <= 0) {
-      // 批次窗口关闭（面板/env 可设 0）：逐条立即上行
-      deliverEnvelope(toInboundEnvelope(msg, { adapterId: cfg.adapterId }))
+      // 批次窗口关闭（面板/env 可设 0）：逐条立即判定 + 上行（判定入口同批次）
+      const verdict = wakeEngine.offer(msg);
+      if (!verdict.wake && verdict.reason !== 'wait-arrived') {
+        log(`唤醒判定不通过（${verdict.reason ?? '无触发器命中'}），丢弃上行: ${kind}:${msg?.convId}`);
+        continue;
+      }
+      performDeliver(msg, 'direct')
         .catch((e) => log(`inbound 异常: ${e?.message ?? e}`));
       continue;
     }

@@ -38,6 +38,13 @@ def _dbg(msg: str) -> None:
 SEND_MIN_INTERVAL_S = 10.0
 # 队列积压上限：超过直接 429（rate_limited），不做无限排队
 SEND_QUEUE_MAX = 5
+# 内容级去重窗口（2026-11-29 实测事故：私聊单 turn 内 AI 两次 tool call 发送
+# 逐字相同的文本——gateway actions 幂等按 callId 挡不住不同 callId 的重复调用，
+# 两条都真实发出（间隔 14s=错峰间隔+UI 耗时，用户看到复读）。同会话+同文本在
+# 窗口内重复入队 → 直接返回成功（deduped 回执，verified=true——内容确实已在
+# 窗口里），不真发。窗口略小于错峰间隔即可覆盖「连发复读」；正常重发场景
+# （用户说没收到）AI 会换措辞，不受影响。
+SEND_DEDUP_WINDOW_S = 25.0
 
 _CHANNEL_FALLBACK = "uia"  # quick_send 的主通道口径（激活窗口+坐标+OCR+粘贴）
 
@@ -59,6 +66,8 @@ class SendThrottler:
         self._lock = threading.Lock()
         self._last_sent_at = 0.0
         self._pending = 0
+        # 内容级去重（send_text）：{conv_id: [(text_norm, ts), ...]}
+        self._recent_texts: dict = {}
         self._worker = threading.Thread(target=self._run, daemon=True,
                                         name="wxsend-worker")
         self._worker.start()
@@ -70,13 +79,35 @@ class SendThrottler:
     def enqueue(self, task: dict) -> dict:
         """task = {conv_id, display_name, text, verify} → 单条发送结果 dict。
 
-        同步等待完成；队列满时返回 rate_limited（不排队、不发送）。
+        同步等待完成；队列满时返回 rate_limited（不排队、不发送）——
+        带 retryAfterMs（2026-11-29 重试语义）：按当前积压粗估队列清空时间
+        （pending × 错峰间隔，下限一个间隔），让 AI 能区分「稍后可重试」与
+        「真失败」，而不是按工具纪律直接放弃那条消息。
         """
         with self._lock:
+            # 内容级去重（仅文本；图片/语音走 mediaId 内容寻址天然幂等）：
+            # 同会话同文本在窗口内重复入队 → 返回 deduped 成功回执不真发。
+            # 实测事故：单 turn 内模型两次 tool call 发逐字相同文案，两条都
+            # 落库（间隔 14s）——callId 级幂等挡不住，必须在内容层兜底。
+            # 两态语义：入队登记 pending（挡住发送中的重复调用）；worker 发送
+            # 成功转 sent（继续挡窗口内复读），失败删除记录（合法重发放行）。
+            text_norm = " ".join(str(task.get("text") or "").split())
+            if text_norm and not task.get("media_path"):
+                now_ts = time.time()
+                bucket = self._recent_texts.setdefault(str(task.get("conv_id")), [])
+                bucket[:] = [r for r in bucket
+                             if now_ts - r[1] < SEND_DEDUP_WINDOW_S]
+                if any(r[0] == text_norm for r in bucket):
+                    return {"ok": True, "channel": _CHANNEL_FALLBACK,
+                            "verified": True, "reason": "deduped",
+                            "queued": False}
+                bucket.append((text_norm, now_ts, task))
             if self._pending >= self._max_pending:
+                eta_ms = int(self._pending * self._min_interval * 1000)
                 return {"ok": False, "channel": _CHANNEL_FALLBACK,
                         "verified": False, "reason": "rate_limited",
-                        "queued": False}
+                        "queued": False,
+                        "retryAfterMs": max(int(self._min_interval * 1000), eta_ms)}
             self._pending += 1
         done = threading.Event()
         self._q.put({"task": task, "done": done})
@@ -96,6 +127,19 @@ class SendThrottler:
                 result = self._send(task)
                 with self._lock:
                     self._last_sent_at = time.time()
+                    # 去重两态结算（2026-11-29）：发送成功 → pending 转 sent
+                    #（记录留窗口内继续挡复读）；失败 → 删除记录（同文本合法
+                    # 重发放行，不会因前次失败被 deduped 误吞）。
+                    if result.get("ok"):
+                        bucket = self._recent_texts.setdefault(
+                            str(task.get("conv_id")), [])
+                        for r in bucket:
+                            if r[2] is task:
+                                bucket[bucket.index(r)] = (r[0], r[1], "sent")
+                                break
+                    else:
+                        bucket = self._recent_texts.get(str(task.get("conv_id")), [])
+                        bucket[:] = [r for r in bucket if r[2] is not task]
                 task["_result"] = result
             except Exception as e:  # 任何异常都翻译成结构化失败，不丢回执
                 task["_result"] = {"ok": False, "channel": _CHANNEL_FALLBACK,
@@ -358,20 +402,35 @@ def _set_default_capture(name_substr: str) -> bool:
 
 
 def _play_wav_on_device(wav_path: str, name_substr: str = "CABLE Input") -> bool:
-    """wav 在指定输出设备上同步播放（sounddevice，wheel 自带 PortAudio）。"""
+    """wav 在 VB-Cable 播放端同步播放（sounddevice / PortAudio）。
+
+    2026-11-28 真机教训（语音气泡「时长对但内容静音」的根因）：
+    - 同一 CABLE Input 在 sd 枚举里有 MME / DirectSound / WASAPI 多份副本，
+      必须选 **Windows WASAPI 版**；MME 版写入不进虚拟线，微信录到静音；
+    - 必须按驱动原生 **48000 Hz** 播放（控制面板 Internal SR；其它采样率
+      在 WASAPI 端点上是 Invalid sample rate 或交付静音）；
+    - wav 非 48k 时逐通道线性重采样（语音可懂度足够，避免额外依赖）。
+    验证：WASAPI 播 × WASAPI 原生捕获（微信同款 API）满幅录回。
+    """
     import wave
 
+    import numpy as np
     import sounddevice as sd
 
-    dev_idx = None
+    RATE = 48000
+    hostapis = [sd.query_hostapis(i)["name"]
+                for i in range(len(sd.query_hostapis()))]
+    candidates = []
     for idx, d in enumerate(sd.query_devices()):
         if d.get("max_output_channels", 0) > 0 and \
                 name_substr.lower() in str(d.get("name", "")).lower():
-            dev_idx = idx
-            break
-    if dev_idx is None:
+            candidates.append((idx, hostapis[d["hostapi"]]))
+    pick = next((x for x in candidates if "WASAPI" in x[1]),
+                candidates[0] if candidates else None)
+    if pick is None:
         return False
-    import numpy as np
+    dev_idx, dev_api = pick
+    _dbg(f"[voice] play device=[{dev_idx}] {dev_api} rate={RATE}")
 
     with wave.open(wav_path, "rb") as w:
         rate, ch, sw, frames = (w.getframerate(), w.getnchannels(),
@@ -383,16 +442,65 @@ def _play_wav_on_device(wav_path: str, name_substr: str = "CABLE Input") -> bool
     data = np.frombuffer(frames, dtype=np_dtype)
     if ch > 1:
         data = data.reshape(-1, ch)
+    if rate != RATE:
+        n_out = max(1, int(round(len(data) * RATE / rate)))
+        src_x = np.arange(len(data))
+        dst_x = np.linspace(0, len(data) - 1, n_out)
+        if ch > 1:
+            data = np.stack([np.interp(dst_x, src_x, data[:, c].astype(np.float64))
+                             for c in range(ch)], axis=1)
+        else:
+            data = np.interp(dst_x, src_x, data.astype(np.float64))
+        data = np.round(data).astype(np_dtype)
     sd_dtype = {1: "uint8", 2: "int16", 4: "int32"}[sw]
-    out = sd.OutputStream(samplerate=rate, channels=ch, dtype=sd_dtype,
+    out = sd.OutputStream(samplerate=RATE, channels=ch, dtype=sd_dtype,
                           device=dev_idx)
     out.start()
     try:
-        out.write(data)
+        out.write(np.ascontiguousarray(data))
     finally:
         out.stop()
         out.close()
     return True
+
+
+def _wait_wechat_capture_active(cable_id: str, wx_pid: int, timeout: float = 15.0):
+    """轮询微信捕获会话在 CABLE Output 上变 active（2026-11-28 时序修复）。
+
+    真机实测：默认设备切换后微信录音流建立可滞后 10s+（综合会话监控证据：
+    切换完成 13:44:43 → 微信会话 active 13:44:55）；此前「长按即播放」会把
+    整段 wav 播在微信尚未开始录音的空窗里——气泡只剩 2s 静音。
+    返回等待秒数；超时返回 None（调用方仍继续播放兜底）。"""
+    import comtypes
+    import ctypes
+
+    from comtypes import CLSCTX_ALL, CoCreateInstance, POINTER
+    from pycaw.constants import CLSID_MMDeviceEnumerator
+    from pycaw.pycaw import (IAudioSessionControl2, IAudioSessionEnumerator,
+                             IAudioSessionManager, IAudioSessionManager2,
+                             IMMDeviceEnumerator)
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            comtypes.CoInitialize()
+            en = CoCreateInstance(CLSID_MMDeviceEnumerator,
+                                  interface=IMMDeviceEnumerator, clsctx=CLSCTX_ALL)
+            dev = en.GetDevice(cable_id)
+            mgr = ctypes.cast(dev.Activate(IAudioSessionManager._iid_, CLSCTX_ALL, None),
+                              POINTER(IAudioSessionManager)).QueryInterface(
+                                  IAudioSessionManager2)
+            enum = mgr.GetSessionEnumerator()
+            for i in range(enum.GetCount()):
+                try:
+                    ctl2 = enum.GetSession(i).QueryInterface(IAudioSessionControl2)
+                    if ctl2.GetProcessId() == wx_pid and ctl2.GetState() == 1:
+                        return round(time.time() - t0, 1)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        time.sleep(0.4)
+    return None
 
 
 def _quick_send_voice_one(task: dict) -> dict:
@@ -467,14 +575,34 @@ def _quick_send_voice_one(task: dict) -> dict:
             return {"ok": False, "channel": _CHANNEL_FALLBACK, "verified": False,
                     "reason": "capture_switch_failed"}
         time.sleep(0.6)  # 等微信跟随默认设备切换
+        # 注：曾尝试 soundcard 预热捕获通路——与 sounddevice 同进程冲突导致
+        # PortAudio C 层崩溃（driver 进程直接死亡），严禁在同进程混用两者。
         # mmsys 对话框抢过前台：重新前置微信（长按按钮需要前台）
         u32.SetForegroundWindow(int(wx.main_hwnd))
         time.sleep(0.5)
         try:
+            # 注：曾试「按住右 Alt」键盘方案——按住 Alt 使前台窗口进入 Win32
+            # 菜单模态循环、阻塞消息泵，PortAudio/WASAPI 初始化直接死锁，
+            # 微信 UI 也被卡住（录音会话从不 active）。禁用，保留鼠标长按。
             u32.SetCursorPos(x, y)
             time.sleep(0.15)
             u32.mouse_event(DOWN, 0, 0, 0, 0)
             try:
+                # 时序修复：等微信录音会话真正 active 再播放
+                # （否则整段 wav 播在微信录音流建立前的空窗 → 气泡只剩静音）
+                wx_pid = ctypes.c_ulong(0)
+                u32.GetWindowThreadProcessId(int(wx.main_hwnd),
+                                             ctypes.byref(wx_pid))
+                waited = _wait_wechat_capture_active(_find_cable_capture_id(),
+                                                     wx_pid.value, timeout=15.0)
+                if waited is None:
+                    try:
+                        from wxread import _err
+                        _err("send_voice 微信录音会话 15s 未 active，照常播放兜底")
+                    except Exception:
+                        pass
+                else:
+                    _dbg(f"[voice] 微信录音 active（等 {waited}s）→ 开始播放")
                 # 长按期间同步播放（播放完再撑 0.3s 确保松手前录音完整）
                 _play_wav_on_device(path)
                 time.sleep(0.3)

@@ -75,20 +75,27 @@ export function toInboundEnvelope(msg, { adapterId } = {}) {
   //                    按此登记记忆层（memory-ingest observeInbound），DSH 经
   //                    memory 识别工具看图。任何一项失败仅丢清单项不丢消息。
   const rawMedia = Array.isArray(msg?.media) ? msg.media : [];
+  // kind 透传（2026-11-29 语音解析修复）：driver 侧按消息类型生成 image/voice；
+  // 旧版此处写死 'image'——语音被当图片登记，memory 图片解析读 .wav 失败
+  // → 「解析失败」。2026-11-29 审计修正：未知 kind **丢弃该项**而非回退 image
+  // （回退会让未知二进制被当图片解析，复现同款事故）；sticker 对齐 gateway
+  // 契约 MEDIA_KINDS（contracts.mjs:47）。
+  const MEDIA_KINDS = ['image', 'voice', 'video', 'file', 'sticker'];
   const valid = rawMedia
     .filter((m) => m && typeof m.id === 'string' && /^ma_[0-9a-f]{12}$/.test(m.id)
-      && typeof m.fileRef === 'string' && m.fileRef)
+      && typeof m.fileRef === 'string' && m.fileRef
+      && MEDIA_KINDS.includes(m.kind))
     .slice(0, 16);
   if (valid.length > 0) {
     envelope.message.media = valid.map((m) => ({
-      kind: 'image',
+      kind: m.kind,
       id: m.id,
       fileRef: String(m.fileRef).slice(0, 1024),
       ...(Number.isFinite(Number(m.bytes)) && Number(m.bytes) > 0 ? { size: Number(m.bytes) } : {}),
     }));
     envelope.media = valid.map((m) => ({
       id: m.id,
-      kind: 'image',
+      kind: m.kind,
       fileRef: String(m.fileRef).slice(0, 1024),
     }));
   }

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -44,6 +45,49 @@ def media_id_from_bytes(data: bytes) -> str:
     return "ma_" + hashlib.sha1(sha256hex.encode()).hexdigest()[:12]
 
 
+# ── XML 泄露兜底闸（2026-11-29，一次性排除所有原始标签进文本的情况）────────
+# 背景：引用回复实测事故（appmsg XML 泄露）后逐类型打了补丁（引用/链接摘要、
+# 系统消息摘要、图片/语音占位替换），但微信还有表情(type47)/语音通话(voip)/
+# 位置/视频号等十几种 XML 载荷类型，未知/未来类型都会走 [{mtype}] {原文} 兜底。
+# 与其继续逐类型打补丁，不如在 _map_message 出口统一兜底：
+#   - 文档级特征判定（<?xml 头 / <msg> 完整文档结构）——正常聊天文本不会出现，
+#     用户手打的 <div>/<img> 单标签不受影响（技术群聊真实场景）；
+#   - 命中即整段视为协议载荷：剥标签 + 反转义实体 + 压空白；
+#   - 剥完为空 → [{mtype}] 类型占位（如 [表情]），绝不返回空文本。
+# 已摘好的分支（占位符/摘要）不含标签，过闸零损伤。
+XML_DECL_RE = re.compile(r"<\?xml\b[^>]*\?>", re.I)
+XML_DOC_RE = re.compile(r"<(/?)(msg|appmsg|sysmsg|refermsg|emoji|voipmsg|voipvideo|videomsg|voicemsg|revokemsg|location|poivideo|finderFeed|stream|appmsgext|sendersName)\b[^>]*>", re.I)
+XML_TAG_RE = re.compile(r"<[^<>]{1,200}>")
+XML_ENTITY_RE = re.compile(r"&lt;|&gt;|&quot;|&#39;|&apos;|&amp;")
+
+
+def strip_xml_leak(text: str, mtype: str = "") -> str:
+    """协议 XML 载荷兜底净化：文档级特征命中才动，否则原样返回。"""
+    if not text:
+        return text
+    has_xml_decl = bool(XML_DECL_RE.search(text))
+    tag_hits = len(XML_DOC_RE.findall(text))
+    has_entity = bool(XML_ENTITY_RE.search(text))
+    # 触发条件（文档级特征，正常聊天文本不会凑齐）：
+    #   <?xml 声明头；或 ≥2 处协议标签（如 <msg>…<emoji …/> 无头载荷）；
+    #   或 1 处协议标签 + 实体残留（转义嵌套）。单发一个 <msg> 字样（聊天
+    #   手打/代码讨论）不触发，避免误伤。
+    if not (has_xml_decl or tag_hits >= 2 or (tag_hits >= 1 and has_entity)):
+        return text
+    stripped = XML_DECL_RE.sub(" ", text)
+    for ent, ch in (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'),
+                    ("&#39;", "'"), ("&apos;", "'"), ("&amp;", "&")):
+        stripped = stripped.replace(ent, ch)
+    # 反转义后再剥一遍标签（两轮）：refermsg.content 内嵌的 &lt;msgsource&gt;
+    # 等实体反转义后才暴露为标签——单轮剥不到（实测踩过）。
+    for _ in range(2):
+        stripped = XML_TAG_RE.sub(" ", stripped)
+    stripped = " ".join(stripped.split()).strip()
+    if not stripped:
+        stripped = f"[{mtype}]" if mtype else "[消息]"
+    return stripped[:8000]
+
+
 def _err(msg: str) -> None:
     # 2026-11-28 落盘：Hidden 启动时 stderr 丢失，窗口采集/水位异常全部静默
     # （排障实测教训）——追加写 state/driver.log，stderr 保留兜底。
@@ -63,6 +107,8 @@ class WxReader:
                  require_at: bool = True, skip_users=None):
         self.state_dir = state_dir
         self.bot_nickname = bot_nickname
+        # bot 身份名集合（昵称+备注名；DB 自动补，__init__ 时 DB 未连先留空）
+        self._bot_names = set()
         self.group_whitelist = set(group_whitelist or [])
         self.require_at = require_at
         self.skip_users = DEFAULT_SKIP_USERS | set(skip_users or [])
@@ -280,10 +326,89 @@ class WxReader:
                 pass
             return None
 
+    def _appmsg_summary(self, content: str) -> str | None:
+        """appmsg（type 49 大类：引用回复/链接/卡片）→ 单行人类可读摘要。
+
+        2026-11-29 实测事故：群友引用 bot 消息评论，wechatauto 把引用归为
+        「文件/链接/卡片」，走 [{mtype}] {原文} 兜底——整段 appmsg XML（含
+        refermsg 嵌套的 msgsource 签名/membercount）原样进消息文本，污染
+        上下文且泄露 wxid。解析规则：
+          - 带 refermsg：`[引用 {displayname}：{原话≤200字}] {title}`——title
+            是引用者的新发言（往往带 @bot，at_me 文本匹配照常生效）；
+          - 无 refermsg：`[链接/卡片] {title}`。
+        解析失败返回 None（走原兜底，绝不因摘要失败丢消息）。"""
+        try:
+            import xml.etree.ElementTree as ET
+            root = ET.fromstring(content)
+            appmsg = root.find("appmsg") if root.tag == "msg" else root
+            if appmsg is None:
+                return None
+            title = " ".join((appmsg.findtext("title") or "").split())
+            refer = appmsg.find("refermsg")
+            if refer is not None:
+                ref_name = (refer.findtext("displayname") or "").strip()
+                ref_content = (refer.findtext("content") or "")
+                # 原话可能是嵌套 XML（引用的是引用/带 msgsource）——剥标签压行
+                if "<" in ref_content:
+                    ref_content = re.sub(r"<[^>]+>", " ", ref_content)
+                ref_content = " ".join(ref_content.split())[:200]
+                head = f"[引用 {ref_name}：{ref_content}]" if ref_name else "[引用]"
+                return f"{head} {title}".strip() or head
+            if title:
+                return f"[链接/卡片] {title}"
+            return None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _sysmsg_summary(content: str) -> str:
+        """系统消息 XML → 单行人类可读摘要（进窗口快照用）。
+
+        sysmsgtemplate（入群邀请等）：取 <template> 模板文本，用 link_list 的
+        成员 nickname 填充 $变量$（多人按 separator 连接）——只保留昵称，wxid
+        不外泄。其余类型取全部 CDATA 纯文本兜底。解析失败返回 '[系统消息]'。"""
+
+        def one(s: str) -> str:
+            return " ".join(re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", s or "", flags=re.S).split())
+
+        try:
+            tpl = re.search(r"<template><!\[CDATA\[(.*?)\]\]></template>", content, re.S)
+            if tpl:
+                out = tpl.group(1)
+                for link in re.finditer(r'<link name="([^"]+)"[^>]*>(.*?)</link>', content, re.S):
+                    name, body = link.group(1), link.group(2)
+                    members = re.findall(r"<nickname><!\[CDATA\[(.*?)\]\]></nickname>", body)
+                    sep = re.search(r"<separator><!\[CDATA\[(.*?)\]\]></separator>", body)
+                    if members:
+                        out = out.replace(f"${name}$", (sep.group(1) if sep else "、").join(members))
+                return (one(out)[:160] or "[系统消息]")
+            texts = re.findall(r"<!\[CDATA\[(.*?)\]\]>", content, re.S)
+            joined = one(" ".join(t for t in texts if t.strip()))[:160]
+            return joined or "[系统消息]"
+        except Exception:
+            return "[系统消息]"
+
     def _map_message(self, db: WeChatDB, conv_id: str, m: dict) -> dict | None:
         content = m.get("content") or ""
         mtype = m.get("type") or ""
         is_group = self._conv_kind(conv_id) == "group"
+
+        # 系统消息（type 10000）友好化（2026-11-29）：原始 sysmsg XML 进快照既
+        # 污染模型上下文又泄露 wxid（入群邀请 sysmsgtemplate 带成员 wxid/nickname）。
+        # 压成单行人类可读摘要；此类消息不作为触发消息（poll 循环按 raw.type 跳过），
+        # 只经 _collect_window 进窗口快照。
+        if mtype == "系统消息" and "<sysmsg" in content:
+            return {
+                "id": f"{m.get('shard', 'x')}:{m.get('local_id')}",
+                "ts": int(m.get("create_time") or 0),
+                "convKind": "group" if is_group else "private",
+                "convId": conv_id,
+                "senderId": "sys",
+                "senderName": "系统",
+                "text": self._sysmsg_summary(content),
+                "atMe": False,
+                "raw": {"type": mtype, "sortSeq": m.get("sort_seq"), "sys": True},
+            }
 
         # 群消息正文剥离 sender 前缀（4.x DB 格式 sender_wxid:\n正文）
         text = content
@@ -291,7 +416,7 @@ class WxReader:
             text = content.split(":\n", 1)[1]
 
         # 图片消息：解密落盘 + ma_ 占位符原位替换（对齐 qq 入站范式）；失败降级
-        # [图片] 前缀。占位符 id 随后经 memory-mcp 识别工具（chat_media_describe）看图。
+        # [图片] 前缀。占位符 id 随后经 memory-mcp 识别工具（chat_image_describe）看图。
         # 语音消息：SILK→WAV 落盘 + [语音|ma_xxx] 占位符；memory 后台 ASR 自动
         # 转写 desc（登记即解析），DSH 经 chat_media_get 读文字（与 qq 全同构）。
         media_items: list = []
@@ -310,7 +435,15 @@ class WxReader:
             else:
                 text = "[语音]"
         elif mtype not in ("文本", "Text"):
-            text = f"[{mtype}] {text}".strip()
+            # 引用/链接/卡片（appmsg）友好化（2026-11-29）：引用 bot 被归「文件/
+            # 链接/卡片」，原 XML 泄露进文本（含 wxid）——压成单行摘要。解析
+            # 失败走原兜底。其余未知类型保持 [{mtype}] 前缀。
+            # 注意传 text（群前缀已剥离）——content 带 `wxid:\n` 头会让
+            # ElementTree 解析必然失败（实测踩过）。
+            summary = None
+            if "<appmsg" in text or "<msg>" in text:
+                summary = self._appmsg_summary(text)
+            text = (summary or f"[{mtype}] {text}").strip()
 
         sender_wxid = m.get("sender_username") or ""
         sender_name = ""
@@ -322,7 +455,26 @@ class WxReader:
         elif m.get("sender_id") == 2:
             sender_name = self.bot_nickname or "self"
 
-        at_me = is_group and bool(self.bot_nickname) and (f"@{self.bot_nickname}" in text)
+        # bot 身份名零配置（2026-11-29 对齐 qq）：qq 的 atMention 读 OneBot 协议
+        # 事件无需配置；微信 DB 无结构化 at 数据（wechatauto 未暴露 BytesExtra），
+        # 只能文本匹配 @名字——这里从 DB 自动拉自己的昵称/备注名（get_self_info），
+        # 未配 WX_BOT_NICKNAME 也能正确判定 at_me（qq get_login_info 同款零配置）。
+        if is_group and not self._bot_names and self._db is not None:
+            try:
+                info = self._db.get_self_info()
+                self._bot_names = {n for n in (info.get("nick_name"), info.get("remark")) if n}
+            except Exception:
+                self._bot_names = set()
+        if self.bot_nickname:
+            self._bot_names.add(self.bot_nickname)
+        at_me = is_group and any(f"@{n}" in text for n in self._bot_names)
+
+        # XML 泄露兜底闸（2026-11-29，一次性排除）：所有类型映射分支的出口统一
+        # 过一道——未知/未来 XML 载荷类型（表情/voip/位置/视频号…）走 [{mtype}]
+        # 兜底时不会再漏原始标签；已摘好的分支（占位符/摘要）零损伤。
+        # 放在 at_me 之后：@判定基于未净化文本不受影响；净化后若剥出 @ 也在
+        # 引用头里（appmsg 摘要已含 title 的 @），下一轮快照重放会正确判定。
+        text = strip_xml_leak(text, str(mtype))
 
         return {
             "id": f"{m.get('shard', 'x')}:{m.get('local_id')}",
@@ -431,8 +583,22 @@ class WxReader:
                 _bot = self.bot_username()
                 if m.get("sender_id") == 2 or (_bot and msg.get("senderId") == _bot):
                     continue
-                if msg["convKind"] == "group" and self.require_at and not msg["atMe"]:
-                    continue  # 群 @ 预过滤（4.3）
+                # 系统消息不作为触发消息（2026-11-29）：入群邀请/撤回提示/拍一拍等
+                # 只经 _collect_window 进快照（友好化单行文本），不触发 turn。
+                # raw.type 来自 _map_message 映射（mtype 是其内部局部变量，poll 循环
+                # 作用域拿不到——曾用 mtype 引发 NameError 500，2026-11-29 修复）。
+                _raw_type = msg.get("raw", {}).get("type")
+                if _raw_type == "系统消息":
+                    continue
+                # 媒体消息豁免 @ 预过滤（2026-11-29 媒体水位设计，防御纵深）：
+                # 占位符无 @ 特征，预过滤会把图/语音挡在 bridge 引擎之前且水位
+                # 照推（判定丢弃=已消费语义对媒体不成立——占位符必须登记成资产
+                # 才有意义）。媒体恒上行，唤醒判定交给桥（引擎有 media 兜底）。
+                if msg["convKind"] == "group" and self.require_at \
+                        and not msg["atMe"] and _raw_type not in ("图片", "语音"):
+                    _err(f"群@预过滤: {user} {msg['id']} type={_raw_type} "
+                         f"text={(msg['text'] or '')[:30]!r}")
+                    continue  # 群 @ 预过滤（4.3，媒体豁免）
                 if window_size > 0:
                     # 统一窗口快照（私聊+群聊）：附触发消息之前的同会话上下文，
                     # raw.sortSeq 为该消息水位锚点（窗口 = 锚点前 n 条）
