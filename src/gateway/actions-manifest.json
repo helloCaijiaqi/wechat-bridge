@@ -221,12 +221,14 @@
             "enum": [
               "messages",
               "reply"
-            ]
+            ],
+            "description": "等什么：messages=等新消息、reply=等对方回复"
           },
           "timeoutMs": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 600000
+            "maximum": 600000,
+            "description": "等待上限毫秒（超时自动返回当前状态）；沉睡前观察必须一次等满建议时长，分多次短等不算观察"
           }
         }
       }
@@ -243,7 +245,8 @@
         ],
         "properties": {
           "config": {
-            "type": "object"
+            "type": "object",
+            "description": "唤醒配置（增量合并）：{mode:潜水/全响应, triggers:[触发词列表], sleepUntil:唤醒时间戳, sleepMinMs/sleepMaxMs:醒睡节奏, recommendedProbability, recommendedKeywords, recommendedPoke, batchWindowMs}——无限期潜水必须保留至少一个触发条件；先 social_state 看当前值再改"
           }
         }
       }
