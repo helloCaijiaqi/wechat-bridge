@@ -61,7 +61,9 @@ if not errorlevel 1 (
   )
   echo [3/3] 启动 bridge（3200，2s 轮询 driver 上行 gateway），输出写入 state\bridge-stdout.log
   cd /d "%ROOT%"
-  start "wx-bridge" cmd /k ""%NODE%" src\bridge.js >> "%ROOT%state\bridge-stdout.log" 2> "%ROOT%state\bridge-stderr.log""
+  rem 2026-12-05 审计 P1-1：改经 run-bridge-loop.bat 循环启动——bridge 崩溃 5s 自动拉起
+  rem （原一次性 cmd /k，主循环外异常即永久下线）。
+  start "wx-bridge" cmd /k "call "%ROOT%scripts\run-bridge-loop.bat" "%NODE%""
 )
 
 echo.

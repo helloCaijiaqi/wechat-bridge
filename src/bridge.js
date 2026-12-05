@@ -512,6 +512,18 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// 进程兜底（2026-12-05 审计 P1-1，qq bridge.js:8009-8027 同款移植）：
+// 主循环自身有 try/catch 退避（mainLoop 内），但 listener 回调、stdout EPIPE 等
+// 主循环外异常此前直接杀进程且无人拉起（start.bat 一次性启动）——现在显式
+// 落日志，uncaughtException 退出后由 run-bridge-loop.bat 5s 重启循环拉起。
+process.on('unhandledRejection', (error) => {
+  log(`未处理 Promise 异常: ${error?.stack ?? error}`);
+});
+process.on('uncaughtException', (error) => {
+  try { log(`致命异常（进程即将退出）: ${error?.stack ?? error}`); } catch {}
+  process.exit(1);
+});
+
 mainLoop().catch((error) => {
   log(`主循环致命退出: ${error?.stack ?? error}`);
   process.exitCode = 1;
